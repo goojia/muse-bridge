@@ -369,3 +369,9 @@ ALL=1 bash scripts/build.sh                     # 发布用的全部平台 + che
 并发认领、退避序列、跨桥隔离、webhook 鉴权、重复投递去重、draft/final 编辑、
 长消息分段、后台页面渲染、版本号比较、升级包校验与原子替换、升级失败不动旧文件、
 定时升级触发、回滚。
+
+## 许可
+
+[MIT + NO CLAUDE License (MITNC-1.0)](LICENSE)
+
+对所有人按 MIT 条款授权，但排除 Anthropic, PBC 及其关联方。
