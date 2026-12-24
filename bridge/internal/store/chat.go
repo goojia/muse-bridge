@@ -103,21 +103,45 @@ func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (mess
 	return messageID, created, err
 }
 
-// InsertOutbound 记录一条桥发出的消息。
+// InsertOutbound 记录一条桥发出的消息。mediaJSON 可为空（纯文本）。
 func (s *Store) InsertOutbound(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
-	text, kind, partsJSON string, idempotencyKey string, now int64) (int64, error) {
+	text, kind, partsJSON string, idempotencyKey string, now int64, mediaJSON string) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
 		`INSERT INTO messages (bridge_id, conversation_id, direction, tg_message_id, reply_to_tg_id,
-		                       sender_name, text, content_kind, tg_parts, idempotency_key, created_at)
-		 VALUES (?,?,'out',?,?,?,?,?,?,?,?)`,
+		                       sender_name, text, content_kind, tg_parts, media_json, idempotency_key, created_at)
+		 VALUES (?,?,'out',?,?,?,?,?,?,?,?,?)`,
 		bridgeID, convID, nullInt(tgMessageID), nullInt(replyTo),
-		"bot", text, kind, nullStr(partsJSON), nullStr(idempotencyKey), now)
+		"bot", text, kind, nullStr(partsJSON), nullStr(mediaJSON), nullStr(idempotencyKey), now)
 	if err != nil {
 		return 0, err
 	}
 	_, _ = s.db.ExecContext(ctx,
 		`UPDATE conversations SET last_message_at=? WHERE id=?`, now, convID)
 	return res.LastInsertId()
+}
+
+// MessageMedia 是 /media 下载需要的消息字段。
+type MessageMedia struct {
+	ID          int64
+	BridgeID    int64
+	MediaJSON   string
+	ContentKind string
+	Text        string
+}
+
+// GetMessage 按 id 取一条消息（含 media_json），供 /media/{id} 下载用。
+func (s *Store) GetMessage(ctx context.Context, id int64) (*MessageMedia, error) {
+	var m MessageMedia
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, bridge_id, COALESCE(media_json,''), content_kind, text
+		   FROM messages WHERE id=?`, id).Scan(&m.ID, &m.BridgeID, &m.MediaJSON, &m.ContentKind, &m.Text)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
 }
 
 // ConversationByChat 找某座桥下某个 chat 的会话。

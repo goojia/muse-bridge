@@ -1,6 +1,9 @@
 package tg
 
-import "strconv"
+import (
+	"encoding/json"
+	"strconv"
+)
 
 // Update 是 Telegram getUpdates / webhook 的最小载荷。
 // 只保留桥会用到的字段，其余丢弃以节省带宽和内存。
@@ -73,29 +76,113 @@ type PhotoSize struct {
 type Voice struct {
 	FileID   string `json:"file_id"`
 	Duration int    `json:"duration"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 type Audio struct {
 	FileID   string `json:"file_id"`
 	Duration int    `json:"duration"`
 	Title    string `json:"title"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 type Video struct {
 	FileID   string `json:"file_id"`
 	Duration int    `json:"duration"`
+	Width    int    `json:"width"`
+	Height   int    `json:"height"`
+	FileName string `json:"file_name"`
+	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 type Document struct {
 	FileID   string `json:"file_id"`
 	FileName string `json:"file_name"`
 	MimeType string `json:"mime_type"`
+	FileSize int64  `json:"file_size"`
 }
 
 type Sticker struct {
 	FileID     string `json:"file_id"`
 	Emoji      string `json:"emoji"`
 	IsAnimated bool   `json:"is_animated"`
+	FileSize   int64  `json:"file_size"`
+}
+
+// MediaItem 是归一后的媒体描述。一条 Telegram 消息一般只带一种媒体，
+// 取最大的那张图 / 文件本体，供 /poll 的 media 字段与 /media/{id} 下载用。
+type MediaItem struct {
+	Type     string `json:"type"` // photo | video | document | voice | audio | sticker
+	FileID   string `json:"file_id"`
+	FileName string `json:"file_name,omitempty"`
+	MimeType string `json:"mime_type,omitempty"`
+	FileSize int64  `json:"file_size,omitempty"`
+	Width    int    `json:"width,omitempty"`
+	Height   int    `json:"height,omitempty"`
+	Duration int    `json:"duration,omitempty"`
+}
+
+// Media 返回这条消息携带的媒体（没有则 nil）。
+func (m *Message) Media() *MediaItem {
+	switch {
+	case len(m.Photo) > 0:
+		big := m.Photo[len(m.Photo)-1]
+		return &MediaItem{Type: "photo", FileID: big.FileID,
+			Width: big.Width, Height: big.Height, FileSize: big.FileSize}
+	case m.Video != nil:
+		return &MediaItem{Type: "video", FileID: m.Video.FileID,
+			FileName: m.Video.FileName, MimeType: m.Video.MimeType, FileSize: m.Video.FileSize,
+			Width: m.Video.Width, Height: m.Video.Height, Duration: m.Video.Duration}
+	case m.Document != nil:
+		return &MediaItem{Type: "document", FileID: m.Document.FileID,
+			FileName: m.Document.FileName, MimeType: m.Document.MimeType, FileSize: m.Document.FileSize}
+	case m.Voice != nil:
+		return &MediaItem{Type: "voice", FileID: m.Voice.FileID,
+			MimeType: m.Voice.MimeType, FileSize: m.Voice.FileSize, Duration: m.Voice.Duration}
+	case m.Audio != nil:
+		return &MediaItem{Type: "audio", FileID: m.Audio.FileID,
+			FileName: m.Audio.FileName, MimeType: m.Audio.MimeType, FileSize: m.Audio.FileSize,
+			Duration: m.Audio.Duration}
+	case m.Sticker != nil:
+		return &MediaItem{Type: "sticker", FileID: m.Sticker.FileID, FileSize: m.Sticker.FileSize}
+	}
+	return nil
+}
+
+// ParseMedia 把入库的 media_json 还原成 MediaItem。
+// 兼容旧格式（{"photo":{"file_id":...}}）：老记录没有统一的 type 字段。
+func ParseMedia(raw string) *MediaItem {
+	if raw == "" {
+		return nil
+	}
+	var item MediaItem
+	if err := json.Unmarshal([]byte(raw), &item); err == nil && item.FileID != "" {
+		return &item
+	}
+	var legacy map[string]struct {
+		FileID   string `json:"file_id"`
+		FileName string `json:"file_name"`
+		MimeType string `json:"mime_type"`
+		FileSize int64  `json:"file_size"`
+		Width    int    `json:"width"`
+		Height   int    `json:"height"`
+		Duration int    `json:"duration"`
+	}
+	if err := json.Unmarshal([]byte(raw), &legacy); err != nil {
+		return nil
+	}
+	for _, kind := range []string{"photo", "video", "document", "voice", "audio", "sticker"} {
+		if v, ok := legacy[kind]; ok && v.FileID != "" {
+			return &MediaItem{Type: kind, FileID: v.FileID, FileName: v.FileName,
+				MimeType: v.MimeType, FileSize: v.FileSize,
+				Width: v.Width, Height: v.Height, Duration: v.Duration}
+		}
+	}
+	return nil
 }
 
 // Content 把消息归一成 "文本 + 类型 + 给模型看的可读描述"。

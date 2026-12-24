@@ -183,9 +183,34 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | POST | `/fail` | `{id, lease_id, error}`，指数退避，超限进死信 |
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
 | GET | `/stats` | 状态分布 + 最近死信 |
-| POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode}`，默认自动 ack |
+| GET | `/media/{id}` | 下载消息里的图片/视频/文件内容（`{id}` 就是 `/poll` 的 `media_url`） |
+| POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode, media?}`，默认自动 ack |
 
 `/poll` 返回的每条消息都带自己的 `lease_id`，避免两批消息混在一起时 ack 用错租约。
+
+### 图片 / 视频 / 文件
+
+**收**：带媒体的消息（图片、视频、文件、语音、音频、贴纸）跟纯文本一样入库、排队。
+`/poll` 返回的那条消息会多两个字段：
+
+- `media`: `{type, file_id, file_name, mime_type, file_size, width, height, duration}`
+  （图片取最大那一档；`type` 是 photo / video / document / voice / audio / sticker）
+- `media_url`: `/media/<消息 id>` —— 带 Bearer 令牌 `GET` 它即可下载文件内容
+  （桥去调 Telegram `getFile` 取回文件流；只能用自己这座桥的消息，跨桥 404）
+
+**发**：`/reply` 的 `media` 数组，每一项给 `url`、`file_id`、`data`(base64) 三者之一：
+
+```json
+{"id":1,"lease_id":"...","text":"配文","mode":"final",
+ "media":[{"type":"photo","url":"https://example.com/a.jpg"},
+          {"type":"document","data":"aGVsbG8=","filename":"a.txt"},
+          {"type":"video","file_id":"BAAC..."}]}
+```
+
+`type`: `photo` / `video` / `document`（文件）/ `audio` / `voice` / `animation`，
+省略按 `document`。可选 `caption` 作配文、`parse_mode`。`media` 只在 `mode=final`
+时发送（`draft` 带 media 会被拒 400）；文字照常先发，再依次发媒体。
+`url` 由 Telegram 自己去取（需要公网可达），`data` 走 multipart 上传（≤50MB）。
 
 `/pending-count` 必须指明是哪座桥：带 `?bridge=<slug>`（hook 用这个，匿名可调）
 或带 Bearer 令牌。**两者都没有时返回 400**，不会退回到"所有桥合计"。
@@ -337,7 +362,8 @@ PUT / DELETE / PROPFIND 三件事。
 
 - **群聊记录是否完整取决于 Telegram 的 privacy mode**。bot 默认只收到 @ 它的消息；要完整记录得去 BotFather 执行 `/setprivacy` → Disable。
 - **记录从建桥开始**，历史消息 Telegram 不补发。
-- 只转发文本。图片/语音/文件记录元信息（`content_hint`），不下载内容。
+- 图片/视频/文件可收可发（见「图片 / 视频 / 文件」一节）；Telegram 的 fetch 上限
+  20MB（`getFile` 标准 Bot API 的上限），超大的文件下载会失败；`data` 上传 ≤50MB。
 - 桥是回复路径上的单点。它挂了就发不出去——换来的是完整记录和 token 不外流。
 
 ## 仓库结构

@@ -28,6 +28,7 @@ type ClaimedMessage struct {
 	Text         string `json:"text"`
 	ContentKind  string `json:"content_kind"`
 	ContentHint  string `json:"content_hint"`
+	MediaJSON    string `json:"media_json"`
 	ReplyToTgID  int64  `json:"reply_to_tg_id"`
 	IsMention    bool   `json:"is_mention"`
 	IsReplyToBot bool   `json:"is_reply_to_bot"`
@@ -176,7 +177,7 @@ func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, 
 	err := tx.QueryRowContext(ctx,
 		`SELECT j.id, j.message_id, j.attempts, j.lease_id,
 		        m.tg_message_id, COALESCE(m.sender_id,0), COALESCE(m.sender_name,''),
-		        m.text, m.content_kind, COALESCE(m.content_hint,''),
+		        m.text, m.content_kind, COALESCE(m.content_hint,''), COALESCE(m.media_json,''),
 		        COALESCE(m.reply_to_tg_id,0), m.created_at, m.is_mention, m.is_reply_to_bot,
 		        c.chat_id, c.chat_type, COALESCE(c.title,''), COALESCE(m.sender_username,'')
 		   FROM jobs j
@@ -185,7 +186,7 @@ func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, 
 		  WHERE j.id=?`, jobID).Scan(
 		&cm.JobID, &cm.MessageID, &cm.Attempts, &cm.LeaseID,
 		&cm.TgMessageID, &cm.FromID, &cm.FromName,
-		&cm.Text, &cm.ContentKind, &cm.ContentHint,
+		&cm.Text, &cm.ContentKind, &cm.ContentHint, &cm.MediaJSON,
 		&cm.ReplyToTgID, &cm.CreatedAt, &cm.IsMention, &cm.IsReplyToBot,
 		&cm.ChatID, &cm.ChatType, &cm.ChatTitle, &cm.FromUsername)
 	return cm, err

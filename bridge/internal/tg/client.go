@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -318,6 +320,162 @@ func RetryAfter(err error) int {
 		return ae.RetryAfter
 	}
 	return 0
+}
+
+// ---------- 媒体（图片 / 视频 / 文件）----------
+
+// File 是 getFile 的返回。
+type File struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id"`
+	FileSize     int64  `json:"file_size"`
+	FilePath     string `json:"file_path"`
+}
+
+// GetFile 用 file_id 换文件路径（DownloadFile 用它下载）。
+func (c *Client) GetFile(ctx context.Context, fileID string) (*File, error) {
+	var f File
+	if err := c.Call(ctx, "getFile", map[string]any{"file_id": fileID}, &f); err != nil {
+		return nil, err
+	}
+	return &f, nil
+}
+
+// DownloadFile 从 Telegram 的文件下载端点读出文件流。
+func (c *Client) DownloadFile(ctx context.Context, filePath string) (io.ReadCloser, int64, error) {
+	u := c.factory.baseURL + "/file/bot" + c.token + "/" + strings.TrimPrefix(filePath, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	if err != nil {
+		return nil, 0, err
+	}
+	resp, err := c.factory.http.Do(req)
+	if err != nil {
+		return nil, 0, fmt.Errorf("下载 telegram 文件失败: %w", err)
+	}
+	if resp.StatusCode != http.StatusOK {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		resp.Body.Close()
+		return nil, 0, &APIError{Method: "downloadFile", Code: resp.StatusCode,
+			HTTPStatus: resp.StatusCode, Description: truncate(string(raw), 200)}
+	}
+	return resp.Body, resp.ContentLength, nil
+}
+
+// mediaMethod 把媒体类型映射到 Telegram 的方法名和上传字段。
+func mediaMethod(kind string) (method, field string, ok bool) {
+	switch kind {
+	case "photo":
+		return "sendPhoto", "photo", true
+	case "video":
+		return "sendVideo", "video", true
+	case "document", "file":
+		return "sendDocument", "document", true
+	case "audio":
+		return "sendAudio", "audio", true
+	case "voice":
+		return "sendVoice", "voice", true
+	case "animation":
+		return "sendAnimation", "animation", true
+	}
+	return "", "", false
+}
+
+// SendMedia 用 URL 或 file_id 发送一个媒体。caption 会作为配文（可空）。
+func (c *Client) SendMedia(ctx context.Context, chatID int64, kind, spec, caption string, replyTo int64, parseMode string) (*SentMessage, error) {
+	method, field, ok := mediaMethod(kind)
+	if !ok {
+		return nil, fmt.Errorf("不支持的媒体类型 %q", kind)
+	}
+	payload := map[string]any{"chat_id": chatID, field: spec}
+	if caption != "" {
+		payload["caption"] = caption
+		if parseMode != "" {
+			payload["parse_mode"] = parseMode
+		}
+	}
+	if replyTo > 0 {
+		payload["reply_parameters"] = map[string]any{
+			"message_id":                  replyTo,
+			"allow_sending_without_reply": true,
+		}
+	}
+	var out SentMessage
+	if err := c.Call(ctx, method, payload, &out); err != nil {
+		return nil, err
+	}
+	return &out, nil
+}
+
+// SendMediaBytes 以 multipart 上传字节发送媒体（muse 给的 data/base64 走这条）。
+func (c *Client) SendMediaBytes(ctx context.Context, chatID int64, kind, filename string, data []byte, caption string, replyTo int64, parseMode string) (*SentMessage, error) {
+	method, field, ok := mediaMethod(kind)
+	if !ok {
+		return nil, fmt.Errorf("不支持的媒体类型 %q", kind)
+	}
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
+		return nil, err
+	}
+	if caption != "" {
+		_ = mw.WriteField("caption", caption)
+		if parseMode != "" {
+			_ = mw.WriteField("parse_mode", parseMode)
+		}
+	}
+	if replyTo > 0 {
+		rp, _ := json.Marshal(map[string]any{"message_id": replyTo, "allow_sending_without_reply": true})
+		_ = mw.WriteField("reply_parameters", string(rp))
+	}
+	if filename == "" {
+		filename = kind
+	}
+	part, err := mw.CreateFormFile(field, filename)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, err
+	}
+	if err := mw.Close(); err != nil {
+		return nil, err
+	}
+
+	endpoint := c.factory.baseURL + "/bot" + c.token + "/" + method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, &buf)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.factory.http.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 telegram 失败: %w", err)
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, err
+	}
+	var ar apiResp
+	if err := json.Unmarshal(raw, &ar); err != nil {
+		return nil, &APIError{Method: method, HTTPStatus: resp.StatusCode,
+			Description: "响应不是 JSON: " + truncate(string(raw), 200)}
+	}
+	if !ar.OK {
+		code := ar.ErrorCode
+		if code == 0 {
+			code = resp.StatusCode
+		}
+		return nil, &APIError{Method: method, Code: code, HTTPStatus: resp.StatusCode,
+			Description: ar.Description, RetryAfter: ar.Parameters.RetryAfter}
+	}
+	var out SentMessage
+	if len(ar.Result) > 0 {
+		if err := json.Unmarshal(ar.Result, &out); err != nil {
+			return nil, fmt.Errorf("解析 %s 返回失败: %w", method, err)
+		}
+	}
+	return &out, nil
 }
 
 func truncate(s string, n int) string {

@@ -5,7 +5,10 @@ import (
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
+	"io"
+	"mime"
 	"net/http"
+	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -50,6 +53,9 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 
 	// v2 新增：回复经桥转发，既拿到完整出站记录，也让 Muse 永远看不到 bot token。
 	mux.HandleFunc("POST /reply", s.withBridge(s.handleReply))
+
+	// 媒体下载：Muse 认领到带图片/视频/文件的消息后，用 /poll 给的 media_url 来这里取内容。
+	mux.HandleFunc("GET /media/{id}", s.withBridge(s.handleMedia))
 
 	// Telegram webhook：URL 里带 slug，secret 走请求头。
 	mux.HandleFunc("POST /tg/{slug}", s.handleWebhook)
@@ -167,7 +173,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, m := range msgs {
-		out = append(out, map[string]any{
+		row := map[string]any{
 			"id":                  m.JobID,
 			"message_id":          m.TgMessageID,
 			"chat_id":             m.ChatID,
@@ -187,7 +193,14 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			// v2 在每条消息上也放一份 lease_id，
 			// 避免两批消息混在一个数组里时 ack 用错租约。
 			"lease_id": m.LeaseID,
-		})
+		}
+		// 带媒体（图片/视频/文件）的消息，附上 media 描述和下载地址。
+		// media_url 是桥自己的相对路径（/media/<消息id>），要带 Bearer 令牌取。
+		if strings.TrimSpace(m.MediaJSON) != "" {
+			row["media"] = json.RawMessage(m.MediaJSON)
+			row["media_url"] = "/media/" + strconv.FormatInt(m.MessageID, 10)
+		}
+		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
@@ -322,12 +335,13 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 	b := bridgeFrom(r.Context())
 	var body struct {
-		ID        int64  `json:"id"`
-		LeaseID   string `json:"lease_id"`
-		Text      string `json:"text"`
-		Mode      string `json:"mode"`
-		ParseMode string `json:"parse_mode"`
-		Ack       *bool  `json:"ack"`
+		ID        int64               `json:"id"`
+		LeaseID   string              `json:"lease_id"`
+		Text      string              `json:"text"`
+		Mode      string              `json:"mode"`
+		ParseMode string              `json:"parse_mode"`
+		Ack       *bool               `json:"ack"`
+		Media     []domain.MediaInput `json:"media"`
 	}
 	if err := readJSON(r, &body); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体必须是 {id, lease_id, text, mode}")
@@ -339,7 +353,7 @@ func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 	if body.Ack != nil {
 		autoAck = *body.Ack
 	}
-	res, err := s.svc.SendReply(r.Context(), b, body.ID, body.LeaseID, body.Text, body.Mode, body.ParseMode, autoAck)
+	res, err := s.svc.SendReply(r.Context(), b, body.ID, body.LeaseID, body.Text, body.Mode, body.ParseMode, autoAck, body.Media...)
 	if errors.Is(err, domain.ErrLeaseMismatch) {
 		writeErr(w, http.StatusConflict, "lease_mismatch：租约已过期或消息已被重新认领")
 		return
@@ -361,6 +375,61 @@ func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "tg_message_id": res.TgMessageID, "parts": res.Parts,
 		"draft": res.Draft, "sent_ids": res.SentIDs,
 	})
+}
+
+// handleMedia 把一条带媒体消息的文件内容从 Telegram 取回来流给 Muse。
+//
+// 路径里的 id 是 /poll 那条消息的 media_url（/media/<消息 id>）里的数字。
+// 必须带 Bearer 令牌（withBridge 已校验），且只能取自己这座桥的消息。
+func (s *Server) handleMedia(w http.ResponseWriter, r *http.Request) {
+	b := bridgeFrom(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "无效的消息 id")
+		return
+	}
+	msg, err := s.st.GetMessage(r.Context(), id)
+	if err != nil || msg.BridgeID != b.ID {
+		writeErr(w, http.StatusNotFound, "消息不存在")
+		return
+	}
+	meta := tg.ParseMedia(msg.MediaJSON)
+	if meta == nil || meta.FileID == "" {
+		writeErr(w, http.StatusNotFound, "这条消息没有媒体")
+		return
+	}
+	client, err := s.svc.Client(r.Context(), b)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	f, err := client.GetFile(r.Context(), meta.FileID)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	body, size, err := client.DownloadFile(r.Context(), f.FilePath)
+	if err != nil {
+		writeErr(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	defer body.Close()
+	ct := meta.MimeType
+	if ct == "" && meta.FileName != "" {
+		ct = mime.TypeByExtension(filepath.Ext(meta.FileName))
+	}
+	if ct == "" {
+		ct = "application/octet-stream"
+	}
+	w.Header().Set("Content-Type", ct)
+	if meta.FileName != "" {
+		w.Header().Set("Content-Disposition",
+			`inline; filename="`+strings.ReplaceAll(meta.FileName, `"`, "")+`"`)
+	}
+	if size > 0 {
+		w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
+	}
+	_, _ = io.Copy(w, io.LimitReader(body, 50<<20))
 }
 
 // handleWebhook 接收 Telegram 投递。

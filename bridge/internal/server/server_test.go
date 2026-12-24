@@ -48,6 +48,12 @@ func (f *fakeTG) count(method string) int {
 func (f *fakeTG) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		// 文件下载端点：/file/bot<token>/<file_path>，直接回原始字节。
+		if strings.HasPrefix(path, "/file/bot") {
+			w.Header().Set("Content-Type", "application/octet-stream")
+			fmt.Fprint(w, "FAKEFILE")
+			return
+		}
 		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 		method := ""
 		if len(parts) >= 2 {
@@ -74,6 +80,14 @@ func (f *fakeTG) handler() http.Handler {
 			f.sent = append(f.sent, payload.Text)
 			f.mu.Unlock()
 			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":1,"type":"private"},"date":0}}`, id)
+		case "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "sendVoice", "sendAnimation":
+			f.mu.Lock()
+			f.nextID++
+			id := f.nextID
+			f.mu.Unlock()
+			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":1,"type":"private"},"date":0}}`, id)
+		case "getFile":
+			fmt.Fprint(w, `{"ok":true,"result":{"file_id":"f1","file_size":8,"file_path":"photos/f1.jpg"}}`)
 		case "editMessageText":
 			var payload struct {
 				Text string `json:"text"`

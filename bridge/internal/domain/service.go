@@ -2,6 +2,7 @@ package domain
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -159,14 +160,57 @@ type ReplyResult struct {
 	SentIDs     []int64 `json:"sent_ids"`
 }
 
+// MediaInput 是 /reply 里附带的一条待发媒体。
+// 每项给 url / file_id / data(base64) 三者之一；type 省略时按 document 处理。
+type MediaInput struct {
+	Type      string `json:"type"`
+	URL       string `json:"url"`
+	FileID    string `json:"file_id"`
+	Data      string `json:"data"`
+	FileName  string `json:"filename"`
+	MimeType  string `json:"mime_type"`
+	Caption   string `json:"caption"`
+	ParseMode string `json:"parse_mode"`
+}
+
+// mediaKind 归一类型名，并校验三种来源只能给一个。
+func (m MediaInput) mediaKind() (string, error) {
+	k := strings.ToLower(strings.TrimSpace(m.Type))
+	if k == "" {
+		k = "document"
+	}
+	switch k {
+	case "photo", "video", "document", "file", "audio", "voice", "animation":
+	default:
+		return "", fmt.Errorf("不支持的媒体类型 %q", m.Type)
+	}
+	n := 0
+	if strings.TrimSpace(m.URL) != "" {
+		n++
+	}
+	if strings.TrimSpace(m.FileID) != "" {
+		n++
+	}
+	if strings.TrimSpace(m.Data) != "" {
+		n++
+	}
+	if n != 1 {
+		return "", fmt.Errorf("media 每项需要 url / file_id / data 三者之一")
+	}
+	return k, nil
+}
+
 // SendReply 把一段文本发回 Telegram。
 //
 // mode=draft：创建或编辑一条占位消息，用于"思考中…"和渐进输出。
 // mode=final：定稿。第一次调用会创建消息，之后分段发送，最后把任务标为 done。
 //
+// media 非空时（只支持 final）：在文字之后依次发送图片 / 视频 / 文件。
+// 每项给 url 或 file_id 或 data(base64) 之一，caption 作为配文。
+//
 // 分段、429 退避、typing 保活、续租和 ack 都在这里完成，
 // 不再依赖 Muse 的 prompt 一步步自觉执行。
-func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, leaseID, text, mode, parseMode string, autoAck bool) (*ReplyResult, error) {
+func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, leaseID, text, mode, parseMode string, autoAck bool, media ...MediaInput) (*ReplyResult, error) {
 	if mode == "" {
 		mode = "final"
 	}
@@ -183,7 +227,10 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 	if job.Status != "processing" || job.LeaseID != leaseID {
 		return nil, ErrLeaseMismatch
 	}
-	if strings.TrimSpace(text) == "" {
+	if len(media) > 0 && mode == "draft" {
+		return nil, fmt.Errorf("media 只在 mode=final 时发送")
+	}
+	if strings.TrimSpace(text) == "" && len(media) == 0 {
 		text = "…"
 	}
 	// Telegram 的老式 Markdown 只认单个 * 表示加粗，模型却习惯输出 **粗体**。
@@ -195,6 +242,10 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 	client, err := s.Client(ctx, b)
 	if err != nil {
 		return nil, err
+	}
+
+	if len(media) > 0 {
+		return s.sendMediaReply(ctx, b, client, job, leaseID, text, parseMode, autoAck, media)
 	}
 
 	// 这里的 typing 由 Typing 管理器负责（认领时启动、final/ack 时停止），
@@ -266,7 +317,143 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 	}
 	blob, _ := json.Marshal(partsJSON)
 	if _, err := s.Store.InsertOutbound(ctx, b.ID, job.ConversationID, job.ReplyTgID,
-		job.TgMessageID, text, "text", string(blob), "", s.Now()); err != nil {
+		job.TgMessageID, text, "text", string(blob), "", s.Now(), ""); err != nil {
+		return nil, err
+	}
+
+	if autoAck {
+		if err := s.Queue.Ack(ctx, job.JobID, leaseID, s.Now()); err != nil {
+			return res, err
+		}
+	}
+	return res, nil
+}
+
+// sendMediaReply 发送“文本（可选） + 若干媒体”的 final 回复。
+func (s *Service) sendMediaReply(ctx context.Context, b *store.Bridge, client *tg.Client, job *store.JobContext,
+	leaseID, text, parseMode string, autoAck bool, media []MediaInput) (*ReplyResult, error) {
+
+	res := &ReplyResult{Draft: false}
+	var sentIDs []int64
+	var partsJSON []map[string]any
+
+	sendText := func(body string, replyTo int64) (int64, error) {
+		sent, err := callWithRetry(ctx, func() (*tg.SentMessage, error) {
+			return client.SendMessage(ctx, job.ChatID, body, replyTo, parseMode)
+		})
+		if err != nil && parseMode != "" && isParseError(err) {
+			sent, err = client.SendMessage(ctx, job.ChatID, body, replyTo, "")
+		}
+		if err != nil {
+			return 0, err
+		}
+		return sent.MessageID, nil
+	}
+	editText := func(msgID int64, body string) error {
+		err := callWithRetryErr(ctx, func() error {
+			return client.EditMessageText(ctx, job.ChatID, msgID, body, parseMode)
+		})
+		if err != nil && parseMode != "" && isParseError(err) {
+			return client.EditMessageText(ctx, job.ChatID, msgID, body, "")
+		}
+		return err
+	}
+
+	// 1) 文字部分（有就发）
+	if strings.TrimSpace(text) != "" {
+		parts := splitText(text, 3800)
+		for i, chunk := range parts {
+			var msgID int64
+			if i == 0 && job.ReplyTgID != 0 {
+				if err := editText(job.ReplyTgID, chunk); err != nil {
+					return nil, err
+				}
+				msgID = job.ReplyTgID
+			} else {
+				var replyTo int64
+				if i == 0 {
+					replyTo = job.ReplyToTgID
+				}
+				id, err := sendText(chunk, replyTo)
+				if err != nil {
+					return nil, err
+				}
+				msgID = id
+				if i == 0 && job.ReplyTgID == 0 {
+					job.ReplyTgID = id
+					s.Store.SetReplyTgID(ctx, job.JobID, id, s.Now())
+				}
+			}
+			sentIDs = append(sentIDs, msgID)
+			partsJSON = append(partsJSON, map[string]any{
+				"index": len(partsJSON), "message_id": msgID, "text": chunk,
+			})
+		}
+	}
+
+	// 2) 媒体部分
+	for _, mi := range media {
+		kind, kerr := mi.mediaKind()
+		if kerr != nil {
+			return nil, kerr
+		}
+		capt := mi.Caption
+		pm := mi.ParseMode
+		if pm == "" {
+			pm = parseMode
+		}
+		attempt := func(mode string) (*tg.SentMessage, error) {
+			switch {
+			case strings.TrimSpace(mi.URL) != "":
+				return client.SendMedia(ctx, job.ChatID, kind, strings.TrimSpace(mi.URL), capt, 0, mode)
+			case strings.TrimSpace(mi.FileID) != "":
+				return client.SendMedia(ctx, job.ChatID, kind, strings.TrimSpace(mi.FileID), capt, 0, mode)
+			default:
+				raw := strings.TrimSpace(mi.Data)
+				if strings.HasPrefix(raw, "data:") {
+					if i := strings.Index(raw, ","); i > 0 {
+						raw = raw[i+1:]
+					}
+				}
+				decoded, derr := base64.StdEncoding.DecodeString(raw)
+				if derr != nil {
+					return nil, fmt.Errorf("media.data 不是合法 base64: %w", derr)
+				}
+				return client.SendMediaBytes(ctx, job.ChatID, kind, mi.FileName, decoded, capt, 0, mode)
+			}
+		}
+		sent, err := attempt(pm)
+		if err != nil && pm != "" && isParseError(err) {
+			sent, err = attempt("")
+		}
+		if err != nil {
+			return nil, err
+		}
+		sentIDs = append(sentIDs, sent.MessageID)
+		partsJSON = append(partsJSON, map[string]any{
+			"index": len(partsJSON), "message_id": sent.MessageID, "media": kind,
+		})
+	}
+
+	if job.ReplyTgID == 0 && len(sentIDs) > 0 {
+		job.ReplyTgID = sentIDs[0]
+		s.Store.SetReplyTgID(ctx, job.JobID, job.ReplyTgID, s.Now())
+	}
+	res.TgMessageID = job.ReplyTgID
+	res.SentIDs = sentIDs
+	res.Parts = len(partsJSON)
+
+	kind0 := "text"
+	var mediaBlob string
+	if len(media) > 0 {
+		kind0, _ = media[0].mediaKind()
+		meta, _ := json.Marshal(tg.MediaItem{Type: kind0, FileID: media[0].FileID,
+			FileName: media[0].FileName, MimeType: media[0].MimeType})
+		mediaBlob = string(meta)
+	}
+	blob, _ := json.Marshal(partsJSON)
+	if _, err := s.Store.InsertOutbound(ctx, b.ID, job.ConversationID, job.ReplyTgID,
+		job.TgMessageID, text, kind0, string(blob), "", s.Now(), mediaBlob); err != nil {
 		return nil, err
 	}
 
@@ -435,33 +622,14 @@ func senderUsername(m *tg.Message) string {
 	return m.From.Username
 }
 
-// mediaJSON 只保留文件 id 与尺寸这类有用信息，不存整个原始更新——
+// mediaJSON 只保留媒体类型、file id 与尺寸这类有用信息，不存整个原始更新——
 // 1GB 的盘经不起把每条 update 原文都存一遍。
 func mediaJSON(m *tg.Message) string {
-	payload := map[string]any{}
-	if len(m.Photo) > 0 {
-		big := m.Photo[len(m.Photo)-1]
-		payload["photo"] = map[string]any{"file_id": big.FileID, "width": big.Width, "height": big.Height}
-	}
-	if m.Voice != nil {
-		payload["voice"] = map[string]any{"file_id": m.Voice.FileID, "duration": m.Voice.Duration}
-	}
-	if m.Audio != nil {
-		payload["audio"] = map[string]any{"file_id": m.Audio.FileID, "duration": m.Audio.Duration, "title": m.Audio.Title}
-	}
-	if m.Video != nil {
-		payload["video"] = map[string]any{"file_id": m.Video.FileID, "duration": m.Video.Duration}
-	}
-	if m.Document != nil {
-		payload["document"] = map[string]any{"file_id": m.Document.FileID, "file_name": m.Document.FileName}
-	}
-	if m.Sticker != nil {
-		payload["sticker"] = map[string]any{"file_id": m.Sticker.FileID, "emoji": m.Sticker.Emoji}
-	}
-	if len(payload) == 0 {
+	item := m.Media()
+	if item == nil {
 		return ""
 	}
-	b, _ := json.Marshal(payload)
+	b, _ := json.Marshal(item)
 	return string(b)
 }
 
