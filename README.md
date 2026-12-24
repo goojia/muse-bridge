@@ -183,6 +183,7 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | POST | `/fail` | `{id, lease_id, error}`，指数退避，超限进死信 |
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
 | GET | `/stats` | 状态分布 + 最近死信 |
+| GET | `/history?chat_id=<id>&limit=20&before_id=` | 某会话的历史消息（新的在前；`next_before_id` 翻页） |
 | GET | `/media/{id}` | 下载消息里的图片/视频/文件内容（`{id}` 就是 `/poll` 的 `media_url`） |
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode, media?}`，默认自动 ack |
 
@@ -211,6 +212,16 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 省略按 `document`。可选 `caption` 作配文、`parse_mode`。`media` 只在 `mode=final`
 时发送（`draft` 带 media 会被拒 400）；文字照常先发，再依次发媒体。
 `url` 由 Telegram 自己去取（需要公网可达），`data` 走 multipart 上传（≤50MB）。
+
+### 对话上下文（history）
+
+桥不替 Muse 记上下文，但全部记录都在库里。`/poll` 每条消息会带：
+
+- `history`：这条之前的同会话对话，**旧→新**，默认 20 条（`/poll?history=N`，0 关）。
+  每项 `{id, direction: in|out, text, content_kind, content_hint, sender_name, created_at}`
+  （`in`=用户，`out`=Muse 之前的回复）。把它和当前消息一起交给模型即可。
+- 更早的：`GET /history?chat_id=<chat_id>&limit=20&before_id=<id>`
+  → `{ok, chat_id, messages:[新的在前], next_before_id}`；`next_before_id` 非 0 就带上取下一页。
 
 `/pending-count` 必须指明是哪座桥：带 `?bridge=<slug>`（hook 用这个，匿名可调）
 或带 Bearer 令牌。**两者都没有时返回 400**，不会退回到"所有桥合计"。

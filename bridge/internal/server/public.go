@@ -57,6 +57,9 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	// 媒体下载：Muse 认领到带图片/视频/文件的消息后，用 /poll 给的 media_url 来这里取内容。
 	mux.HandleFunc("GET /media/{id}", s.withBridge(s.handleMedia))
 
+	// 会话历史：/poll 里的 history 不够长时可以按 chat_id 主动拉更早的消息。
+	mux.HandleFunc("GET /history", s.withBridge(s.handleHistory))
+
 	// Telegram webhook：URL 里带 slug，secret 走请求头。
 	mux.HandleFunc("POST /tg/{slug}", s.handleWebhook)
 }
@@ -149,6 +152,13 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit := intParam(q.Get("limit"), 5)
 	lease := int64(intParam(q.Get("lease_seconds"), s.svc.Queue.DefaultLeaseSeconds()))
+	histLimit := int(intParam(q.Get("history"), 20))
+	if histLimit < 0 {
+		histLimit = 0
+	}
+	if histLimit > 100 {
+		histLimit = 100
+	}
 
 	msgs, leaseID, err := s.svc.Queue.Claim(r.Context(), b.ID, int64(limit), lease, now)
 	if err != nil {
@@ -200,12 +210,83 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			row["media"] = json.RawMessage(m.MediaJSON)
 			row["media_url"] = "/media/" + strconv.FormatInt(m.MessageID, 10)
 		}
+		// 上下文：把这条之前的同会话消息（旧→新）一并给出，Muse 才有多轮对话记忆。
+		// history=0 可关闭；默认 20 条。
+		if histLimit > 0 {
+			row["history"] = s.historyItems(r.Context(), m.ConversationID, m.MessageID, histLimit)
+		}
 		out = append(out, row)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,
 		"lease_id": leaseID,
 		"messages": out,
+	})
+}
+
+// historyItems 取某条消息之前的同会话历史（旧→新），供 /poll 的 history 字段用。
+func (s *Server) historyItems(ctx context.Context, convID, beforeID int64, limit int) []map[string]any {
+	rows, err := s.st.ListMessages(ctx, convID, beforeID, limit)
+	if err != nil {
+		return nil
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for i := len(rows) - 1; i >= 0; i-- { // ListMessages 是最新在前，history 要旧→新
+		m := rows[i]
+		out = append(out, map[string]any{
+			"id": m.ID, "direction": m.Direction, "text": m.Text,
+			"content_kind": m.ContentKind, "content_hint": m.ContentHint,
+			"sender_name": m.SenderName, "created_at": m.CreatedAt,
+		})
+	}
+	return out
+}
+
+// handleHistory 按 chat_id 拉某会话的历史（新的在前），供 Muse 主动补上下文。
+//
+// query: chat_id(必填) / limit(默认 20，最大 200) / before_id(取更早的：< 该 id)
+// 返回 messages 新的在前；next_before_id 是下一页可用的 before_id（没有更多为 0）。
+func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
+	b := bridgeFrom(r.Context())
+	q := r.URL.Query()
+	chatID, err := strconv.ParseInt(strings.TrimSpace(q.Get("chat_id")), 10, 64)
+	if err != nil || chatID == 0 {
+		writeErr(w, http.StatusBadRequest, "需要 chat_id 参数")
+		return
+	}
+	conv, err := s.st.ConversationByChat(r.Context(), b.ID, chatID)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "会话不存在")
+		return
+	}
+	limit := int(intParam(q.Get("limit"), 20))
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	before := intParam(q.Get("before_id"), 0)
+	rows, err := s.st.ListMessages(r.Context(), conv.ID, before, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, m := range rows {
+		out = append(out, map[string]any{
+			"id": m.ID, "direction": m.Direction, "text": m.Text,
+			"content_kind": m.ContentKind, "content_hint": m.ContentHint,
+			"sender_name": m.SenderName, "sender_username": m.SenderUsername,
+			"created_at": m.CreatedAt,
+		})
+	}
+	next := int64(0)
+	if len(rows) == limit && len(rows) > 0 {
+		next = rows[len(rows)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "chat_id": chatID, "messages": out, "next_before_id": next,
 	})
 }
 

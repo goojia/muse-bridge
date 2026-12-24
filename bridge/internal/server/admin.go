@@ -719,6 +719,7 @@ func onboardPrompt(base, slug string) string {
 接口（除 pending-count 外都要带 Bearer 令牌；任务 id 的字段名就是 id，返回都是 JSON，成功时 ok 为 true）：
 - GET {hook} → {"ok":true,"pending":N}，N 是这座桥的待处理消息数；
 - GET /poll?limit=5&lease_seconds=180 → 认领待处理消息，返回 {"ok":true,"lease_id":"...","messages":[...]}。每条消息有 id、lease_id，以及消息文本、发送者、chat_id 等字段；返回空数组表示当前没有可认领的消息，直接结束这一轮；lease_seconds 要够覆盖你的思考时间，默认 180 秒，范围 30–900；
+- 每条消息还带 history 数组：这条之前的同会话对话（旧→新，每项有 direction：in=用户 / out=你的回复、text、content_kind、content_hint、created_at），把它当上下文和当前消息一起理解；默认 20 条，可用 /poll 的 history 参数调整（0=不要）。更早的历史用 GET /history?chat_id=<chat_id>&limit=20（新的在前，下一页带 before_id=<next_before_id>）；
 - POST /reply {"id":1,"lease_id":"...","text":"...","mode":"final"} → 发出回复。mode 只能是 draft 或 final，省略按 final 处理：draft 先占位、后续编辑同一条，适合边想边发；final 是定稿。桥会自动分段、退避重试并 ack，发完不用再调 ack；
 - 消息带图片/视频/文件时，/poll 该条消息会多出 media（type、file_id、file_name、mime_type、file_size、width/height/duration）和 media_url；带 Bearer 令牌 GET {base}/media/<消息id> 下载文件内容。回复里要发图片/视频/文件，就在 /reply 上加 media 数组：{"id":1,"lease_id":"...","text":"配文","media":[{"type":"photo","url":"https://..."}]}；type 是 photo / video / document（文件用 document），每项给 url 或 file_id 或 data(base64) 三者之一，可选 caption 作配文；media 只在 mode=final 时发送（文字仍照常发）；
 - POST /ack {"ids":[1],"lease_id":"..."} → 不回复，直接完成；

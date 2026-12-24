@@ -15,25 +15,26 @@ var ErrLeaseMismatch = errors.New("lease mismatch")
 
 // ClaimedMessage 是认领成功的一条待办，附带回复所需的全部上下文。
 type ClaimedMessage struct {
-	JobID        int64  `json:"job_id"`
-	MessageID    int64  `json:"message_id"`
-	LeaseID      string `json:"lease_id"`
-	ChatID       int64  `json:"chat_id"`
-	ChatType     string `json:"chat_type"`
-	ChatTitle    string `json:"chat_title"`
-	TgMessageID  int64  `json:"tg_message_id"`
-	FromID       int64  `json:"from_id"`
-	FromUsername string `json:"from_username"`
-	FromName     string `json:"from_name"`
-	Text         string `json:"text"`
-	ContentKind  string `json:"content_kind"`
-	ContentHint  string `json:"content_hint"`
-	MediaJSON    string `json:"media_json"`
-	ReplyToTgID  int64  `json:"reply_to_tg_id"`
-	IsMention    bool   `json:"is_mention"`
-	IsReplyToBot bool   `json:"is_reply_to_bot"`
-	Attempts     int    `json:"attempts"`
-	CreatedAt    int64  `json:"created_at"`
+	JobID          int64  `json:"job_id"`
+	MessageID      int64  `json:"message_id"`
+	ConversationID int64  `json:"-"`
+	LeaseID        string `json:"lease_id"`
+	ChatID         int64  `json:"chat_id"`
+	ChatType       string `json:"chat_type"`
+	ChatTitle      string `json:"chat_title"`
+	TgMessageID    int64  `json:"tg_message_id"`
+	FromID         int64  `json:"from_id"`
+	FromUsername   string `json:"from_username"`
+	FromName       string `json:"from_name"`
+	Text           string `json:"text"`
+	ContentKind    string `json:"content_kind"`
+	ContentHint    string `json:"content_hint"`
+	MediaJSON      string `json:"media_json"`
+	ReplyToTgID    int64  `json:"reply_to_tg_id"`
+	IsMention      bool   `json:"is_mention"`
+	IsReplyToBot   bool   `json:"is_reply_to_bot"`
+	Attempts       int    `json:"attempts"`
+	CreatedAt      int64  `json:"created_at"`
 }
 
 // Queue 是任务队列的状态机。
@@ -175,7 +176,7 @@ func (q *Queue) Claim(ctx context.Context, bridgeID int64, limit, leaseSeconds, 
 func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, error) {
 	var cm ClaimedMessage
 	err := tx.QueryRowContext(ctx,
-		`SELECT j.id, j.message_id, j.attempts, j.lease_id,
+		`SELECT j.id, j.message_id, j.attempts, j.lease_id, m.conversation_id,
 		        m.tg_message_id, COALESCE(m.sender_id,0), COALESCE(m.sender_name,''),
 		        m.text, m.content_kind, COALESCE(m.content_hint,''), COALESCE(m.media_json,''),
 		        COALESCE(m.reply_to_tg_id,0), m.created_at, m.is_mention, m.is_reply_to_bot,
@@ -184,7 +185,7 @@ func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, 
 		   JOIN messages m ON m.id = j.message_id
 		   JOIN conversations c ON c.id = m.conversation_id
 		  WHERE j.id=?`, jobID).Scan(
-		&cm.JobID, &cm.MessageID, &cm.Attempts, &cm.LeaseID,
+		&cm.JobID, &cm.MessageID, &cm.Attempts, &cm.LeaseID, &cm.ConversationID,
 		&cm.TgMessageID, &cm.FromID, &cm.FromName,
 		&cm.Text, &cm.ContentKind, &cm.ContentHint, &cm.MediaJSON,
 		&cm.ReplyToTgID, &cm.CreatedAt, &cm.IsMention, &cm.IsReplyToBot,
