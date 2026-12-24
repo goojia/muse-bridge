@@ -730,7 +730,11 @@ Hook：
 - 建一个名为 muse-bridge-pending 的 hook，每 5 秒请求一次 GET {hook}。
 - pending 为 0 就安静退出，不要产生任何输出；大于 0 就唤醒你，走一遍 poll → reply；
 - 同一批待处理不要反复唤醒自己：上一次唤醒后 90 秒内、且数量没有增加，继续等下一轮；
-- 唤醒只是提示「有活」，具体有哪些消息仍然要靠 poll 认领，不要拿 pending 的数字当消息内容。`)
+- 唤醒只是提示「有活」，具体有哪些消息仍然要靠 poll 认领，不要拿 pending 的数字当消息内容。
+
+定时兜底：
+- 再定一个每 5 分钟触发的定时任务，同样 GET {hook} 检查一遍。
+- pending 为 0 就安静结束；大于 0 就照上面走一遍 poll → reply。`)
 }
 
 func (s *Server) handleBridgeSettings(w http.ResponseWriter, r *http.Request) {
