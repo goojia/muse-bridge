@@ -102,3 +102,41 @@ func TestFTSBackfillOnUpgrade(t *testing.T) {
 		t.Fatalf("新消息应被索引，实际 %d, %v", len(rows), err)
 	}
 }
+
+// agent 搜索的范围过滤：chat_id、before_id 翻页、空关键词。
+func TestSearchMessagesScoped(t *testing.T) {
+	ctx := context.Background()
+	st := newTestStore(t)
+	bridgeID := seedBridgeWithMessages(t, st, "公园散步第一条", "公园散步第二条")
+	if _, _, err := st.IngestInbound(ctx, &Inbound{
+		BridgeID: bridgeID, ChatID: 888, ChatType: "private", Direction: "in",
+		TgMessageID: 50, SenderName: "家", Text: "别的会话聊公园散步",
+		ContentKind: "text", UpdateID: 3000, CreatedAt: 300,
+	}, 300); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := st.SearchMessagesScoped(ctx, bridgeID, 999, 0, "公园散步", 50)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("chat_id=999 应 2 条，实际 %d, %v", len(rows), err)
+	}
+	if rows[0].ChatID != 999 {
+		t.Fatalf("结果应带 chat_id，实际 %+v", rows[0])
+	}
+	all, err := st.SearchMessagesScoped(ctx, bridgeID, 0, 0, "公园散步", 50)
+	if err != nil || len(all) != 3 {
+		t.Fatalf("不限会话应 3 条，实际 %d, %v", len(all), err)
+	}
+	rows, err = st.SearchMessagesScoped(ctx, bridgeID, 0, all[0].ID, "公园散步", 50)
+	if err != nil || len(rows) != 2 {
+		t.Fatalf("before_id 翻页应剩更早 2 条，实际 %d, %v", len(rows), err)
+	}
+	rows, err = st.SearchMessagesScoped(ctx, bridgeID, 0, 0, "  ", 50)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("空关键词应返回空，实际 %d, %v", len(rows), err)
+	}
+	rows, err = st.SearchMessagesScoped(ctx, bridgeID+999, 0, 0, "公园散步", 50)
+	if err != nil || len(rows) != 0 {
+		t.Fatalf("别的桥应搜不到，实际 %d, %v", len(rows), err)
+	}
+}

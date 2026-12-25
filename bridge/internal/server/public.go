@@ -77,6 +77,9 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	// 会话历史：/poll 里的 history 不够长时可以按 chat_id 主动拉更早的消息。
 	mux.HandleFunc("GET /history", s.withBridge(s.handleHistory))
 
+	// 全文搜索：agent 按关键词查旧对话，只搜令牌所属这座桥。
+	mux.HandleFunc("GET /search-messages", s.withBridge(s.handleSearchMessages))
+
 	// Telegram webhook：URL 里带 slug，secret 走请求头。
 	mux.HandleFunc("POST /tg/{slug}", s.handleWebhook)
 }
@@ -389,6 +392,62 @@ func (s *Server) handleHistory(w http.ResponseWriter, r *http.Request) {
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok": true, "chat_id": chatID, "messages": out, "next_before_id": next,
+	})
+}
+
+// handleSearchMessages 按关键词全文搜索旧对话，供 Muse 补记忆层上下文。
+//
+// query: q(必填) / limit(默认 20，最大 200) / chat_id(可选，只搜该会话) /
+// before_id(取更早的：< 该 id)。返回 messages 新的在前；
+// next_before_id 是下一页可用的 before_id（没有更多为 0），与 /history 一致。
+// 只搜令牌所属的桥，绝不跨桥。关键词 >= 3 字符走 FTS5 trigram 子串匹配，
+// 更短的回退 LIKE，两种都能查，短词只是慢一些。
+func (s *Server) handleSearchMessages(w http.ResponseWriter, r *http.Request) {
+	b := bridgeFrom(r.Context())
+	q := r.URL.Query()
+	keyword := strings.TrimSpace(q.Get("q"))
+	if keyword == "" {
+		writeErr(w, http.StatusBadRequest, "需要 q 参数")
+		return
+	}
+	var chatID int64
+	if raw := strings.TrimSpace(q.Get("chat_id")); raw != "" {
+		v, err := strconv.ParseInt(raw, 10, 64)
+		if err != nil || v == 0 {
+			writeErr(w, http.StatusBadRequest, "chat_id 无效")
+			return
+		}
+		chatID = v
+	}
+	limit := int(intParam(q.Get("limit"), 20))
+	if limit < 1 {
+		limit = 20
+	}
+	if limit > 200 {
+		limit = 200
+	}
+	before := intParam(q.Get("before_id"), 0)
+	rows, err := s.st.SearchMessagesScoped(r.Context(), b.ID, chatID, before, keyword, limit)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	out := make([]map[string]any, 0, len(rows))
+	for _, m := range rows {
+		out = append(out, map[string]any{
+			"id": m.ID, "chat_id": m.ChatID, "chat_title": m.ChatTitle,
+			"direction": m.Direction, "text": m.Text,
+			"content_kind": m.ContentKind, "content_hint": m.ContentHint,
+			"sender_name": m.SenderName, "sender_username": m.SenderUsername,
+			"created_at": m.CreatedAt,
+		})
+	}
+	next := int64(0)
+	if len(rows) == limit && len(rows) > 0 {
+		next = rows[len(rows)-1].ID
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "query": keyword, "messages": out, "next_before_id": next,
 	})
 }
 

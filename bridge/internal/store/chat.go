@@ -217,6 +217,8 @@ type MessageRow struct {
 	ID             int64
 	BridgeID       int64
 	ConversationID int64
+	ChatID         int64
+	ChatTitle      string
 	Direction      string
 	TgMessageID    int64
 	ReplyToTgID    int64
@@ -406,11 +408,18 @@ func (s *Store) ExportMessages(ctx context.Context, bridgeID, convID, from, to i
 }
 
 // SearchMessages 全文检索，供后台搜索页使用。结果新的在前。
+// bridgeID=0 表示全部桥（仅后台管理员可用）；agent 接口必须传令牌所属桥。
+func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword string, limit int) ([]*MessageRow, error) {
+	return s.SearchMessagesScoped(ctx, bridgeID, 0, 0, keyword, limit)
+}
+
+// SearchMessagesScoped 是带会话与翻页过滤的全文检索，供 agent 搜索接口使用。
+// chatID=0 表示不限会话；beforeID>0 时只返回 id 更小（更早）的结果，与 /history 的翻页一致。
 //
 // 关键词 >= 3 个字符走 FTS5 trigram 索引（子串匹配，中文可用）；
 // 更短的关键词 trigram 索引查不了，回退到 LIKE 全表扫描——
-// 短词本来就没法靠索引区分，量大时慢，但结果正确。
-func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword string, limit int) ([]*MessageRow, error) {
+// 短词本来就没法靠索引区分，量大时慢，但结果正确。空关键词返回空结果。
+func (s *Store) SearchMessagesScoped(ctx context.Context, bridgeID, chatID, beforeID int64, keyword string, limit int) ([]*MessageRow, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
@@ -419,6 +428,10 @@ func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword stri
 		return nil, nil
 	}
 
+	cols := `m.id, m.bridge_id, m.conversation_id, c.chat_id, COALESCE(c.title,''),
+	         m.direction, COALESCE(m.tg_message_id,0),
+	         COALESCE(m.sender_name,''), COALESCE(m.sender_username,''),
+	         m.text, m.content_kind, COALESCE(m.content_hint,''), m.created_at`
 	var (
 		q    string
 		args []any
@@ -426,24 +439,31 @@ func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword stri
 	if len([]rune(keyword)) >= 3 {
 		// 引号包成短语做子串匹配；内部的引号按 FTS5 规则双写转义。
 		phrase := `"` + strings.ReplaceAll(keyword, `"`, `""`) + `"`
-		q = `SELECT m.id, m.bridge_id, m.conversation_id, m.direction,
-		            COALESCE(m.tg_message_id,0), COALESCE(m.sender_name,''),
-		            m.text, m.created_at
+		q = `SELECT ` + cols + `
 		       FROM messages_fts f
 		       JOIN messages m ON m.id = f.rowid
+		       JOIN conversations c ON c.id = m.conversation_id
 		      WHERE messages_fts MATCH ?`
 		args = []any{phrase}
 	} else {
 		kw := "%" + strings.ReplaceAll(strings.ReplaceAll(keyword, "%", `\%`), "_", `\_`) + "%"
-		q = `SELECT m.id, m.bridge_id, m.conversation_id, m.direction,
-		            COALESCE(m.tg_message_id,0), COALESCE(m.sender_name,''),
-		            m.text, m.created_at
-		       FROM messages m WHERE m.text LIKE ? ESCAPE '\'`
+		q = `SELECT ` + cols + `
+		       FROM messages m
+		       JOIN conversations c ON c.id = m.conversation_id
+		      WHERE m.text LIKE ? ESCAPE '\'`
 		args = []any{kw}
 	}
 	if bridgeID > 0 {
 		q += ` AND m.bridge_id=?`
 		args = append(args, bridgeID)
+	}
+	if chatID != 0 {
+		q += ` AND c.chat_id=?`
+		args = append(args, chatID)
+	}
+	if beforeID > 0 {
+		q += ` AND m.id < ?`
+		args = append(args, beforeID)
 	}
 	q += ` ORDER BY m.id DESC LIMIT ?`
 	args = append(args, limit)
@@ -456,8 +476,9 @@ func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword stri
 	var out []*MessageRow
 	for rows.Next() {
 		var m MessageRow
-		if err := rows.Scan(&m.ID, &m.BridgeID, &m.ConversationID, &m.Direction,
-			&m.TgMessageID, &m.SenderName, &m.Text, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.BridgeID, &m.ConversationID, &m.ChatID, &m.ChatTitle,
+			&m.Direction, &m.TgMessageID, &m.SenderName, &m.SenderUsername,
+			&m.Text, &m.ContentKind, &m.ContentHint, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &m)

@@ -184,6 +184,7 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
 | GET | `/stats` | 状态分布 + 最近死信 |
 | GET | `/history?chat_id=<id>&limit=20&before_id=` | 某会话的历史消息（新的在前；`next_before_id` 翻页） |
+| GET | `/search-messages?q=<关键词>&limit=20&chat_id=&before_id=` | 按关键词全文搜索本桥旧对话（新的在前；`next_before_id` 翻页）。只搜令牌所属桥；≥3 字符走 FTS5 trigram，更短回退 LIKE |
 | GET | `/media/{id}` | 下载消息里的图片/视频/文件内容（`{id}` 就是 `/poll` 的 `media_url`） |
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode, media?}`，默认自动 ack |
 | GET | `/health` | 就绪探针：`{ok, version, db}`，数据库不通时 503 |
@@ -223,6 +224,8 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
   （`in`=用户，`out`=Muse 之前的回复）。把它和当前消息一起交给模型即可。
 - 更早的：`GET /history?chat_id=<chat_id>&limit=20&before_id=<id>`
   → `{ok, chat_id, messages:[新的在前], next_before_id}`；`next_before_id` 非 0 就带上取下一页。
+- 按关键词找旧对话：`GET /search-messages?q=<关键词>&limit=20`，可加 `chat_id` 只搜某会话、
+  `before_id` 翻页；只搜令牌所属的桥，返回形状与 `/history` 一致（另带 `query` 与 `chat_id`/`chat_title`）。
 
 `/pending-count` 必须指明是哪座桥：带 `?bridge=<slug>`（hook 用这个，匿名可调）
 或带 Bearer 令牌。**两者都没有时返回 400**，不会退回到"所有桥合计"。
