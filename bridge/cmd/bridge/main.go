@@ -205,6 +205,10 @@ func main() {
 		}()
 	}
 
+	// 监听起来之后再核对 webhook：换域名后 Telegram 还记着旧地址，
+	// 不重注册更新就永远进不来。异步跑，Telegram 故障不拖启动。
+	go svc.EnsureWebhooks(ctx)
+
 	select {
 	case <-ctx.Done():
 		log.Printf("收到退出信号，正在关闭…")
