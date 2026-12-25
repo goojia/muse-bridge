@@ -1,0 +1,49 @@
+name: ci
+
+# 平时 push / PR 就跑检查，不等打 tag 发版时才发现测试红了。
+# release.yml 负责出二进制，这里只做质量门禁。
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: bridge/go.mod
+          cache-dependency-path: bridge/go.sum
+
+      - name: gofmt 检查
+        working-directory: bridge
+        run: |
+          unformatted=$(gofmt -l .)
+          if [ -n "$unformatted" ]; then
+            echo "以下文件未 gofmt："
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: go vet
+        working-directory: bridge
+        run: go vet ./...
+
+      - name: 单元测试
+        working-directory: bridge
+        run: go test ./...
+
+      - name: 竞态检测
+        working-directory: bridge
+        run: go test -race ./internal/domain/ ./internal/server/ ./internal/store/
+
+      - name: govulncheck
+        working-directory: bridge
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...

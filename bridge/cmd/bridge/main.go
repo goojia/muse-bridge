@@ -136,15 +136,19 @@ func main() {
 		go backup.RunDaily(ctx, bk)
 	}
 
+	// 不设 WriteTimeout：长轮询和媒体下载都要挂/传一段时间，
+	// 写超时会把它们中途掐掉。IdleTimeout 只管 keep-alive 空闲连接。
 	adminSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Admin(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 	publicSrv := &http.Server{
 		Addr:              cfg.PublicAddr,
 		Handler:           srv.Public(),
 		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	errCh := make(chan error, 3)
@@ -214,7 +218,7 @@ func main() {
 	_ = publicSrv.Shutdown(shutdownCtx)
 	// 停掉所有"输入中"保活，否则进程走了 Telegram 那边还在转圈。
 	svc.Typing.StopAll()
-	os.Exit(0)
+	// 直接 return 而不是 os.Exit(0)：让 defer 的数据库关闭等清理真正执行。
 }
 
 // bootstrapAdmin 决定这次启动要不要动管理员账号。

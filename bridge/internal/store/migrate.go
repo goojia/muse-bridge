@@ -43,7 +43,56 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("添加 token_enc 列失败: %w", err)
 		}
 	}
+
+	if err := s.ensureFTS(ctx); err != nil {
+		return err
+	}
 	return nil
+}
+
+// ensureFTS 建立 messages 的 FTS5 全文索引（trigram 分词）。
+//
+// 以前搜索是 LIKE '%词%' 全表扫描，消息一多就慢。trigram 支持子串匹配，
+// 中文不需要分词词典；代价是关键词至少 3 个字符，更短的搜索在
+// SearchMessages 里回退到 LIKE。
+//
+// 用 external content 模式：索引只存倒排表，正文仍以 messages 为准，
+// 靠三个触发器保持同步。首次建立时 rebuild 一次把存量消息灌进去；
+// 之后每次启动只做一次存在性检查。放在 migrate 而不是 schema 里，
+// 是因为要区分"刚建好、需要回填"和"早就有了"。
+func (s *Store) ensureFTS(ctx context.Context) error {
+	var exists int
+	err := s.db.QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='messages_fts'`).Scan(&exists)
+	if err != nil {
+		return fmt.Errorf("检查全文索引失败: %w", err)
+	}
+	if exists > 0 {
+		return nil
+	}
+	stmts := []string{
+		`CREATE VIRTUAL TABLE messages_fts USING fts5(
+		   text, content='messages', content_rowid='id', tokenize='trigram')`,
+		`CREATE TRIGGER messages_fts_ai AFTER INSERT ON messages BEGIN
+		   INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+		 END`,
+		`CREATE TRIGGER messages_fts_ad AFTER DELETE ON messages BEGIN
+		   INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+		 END`,
+		`CREATE TRIGGER messages_fts_au AFTER UPDATE OF text ON messages BEGIN
+		   INSERT INTO messages_fts(messages_fts, rowid, text) VALUES ('delete', old.id, old.text);
+		   INSERT INTO messages_fts(rowid, text) VALUES (new.id, new.text);
+		 END`,
+		`INSERT INTO messages_fts(messages_fts) VALUES ('rebuild')`,
+	}
+	return s.Tx(ctx, func(tx *sql.Tx) error {
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				return fmt.Errorf("建立全文索引失败: %w", err)
+			}
+		}
+		return nil
+	})
 }
 
 func (s *Store) migrateChatIDsToUserIDs(ctx context.Context) error {

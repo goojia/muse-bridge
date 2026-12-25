@@ -2,6 +2,9 @@ package server_test
 
 import (
 	"bytes"
+	"crypto/pbkdf2"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -164,13 +167,29 @@ func newFixture(t *testing.T) *fixture {
 		t.Fatalf("建令牌: %v", err)
 	}
 
-	if err := st.UpsertAdmin(t.Context(), "admin", secret.HashPassword("pw"), now); err != nil {
+	if err := st.UpsertAdmin(t.Context(), "admin", testAdminHash(), now); err != nil {
 		t.Fatalf("建管理员: %v", err)
 	}
 
 	return &fixture{srv: srv, st: st, tg: fake, public: srv.Public(), admin: srv.Admin(),
 		token: token, bridge: b}
 }
+
+// testAdminHash 返回低迭代次数的管理员密码哈希，只算一次、全测试复用。
+//
+// 生产参数是 21 万轮 PBKDF2，每个 fixture 都 HashPassword 一遍、
+// 登录时再 VerifyPassword 一遍，68 个测试光这项就烧掉大半时间
+// （server 包以前要跑 34 秒）。VerifyPassword 按哈希串里自带的 iter
+// 校验，所以测试哈希用 1000 轮不影响被测逻辑；生产强度的
+// HashPassword 本身在 secret 包的测试里覆盖。
+var testAdminHash = sync.OnceValue(func() string {
+	salt := []byte("0123456789abcdef")
+	sum, err := pbkdf2.Key(sha256.New, "pw", salt, 1000, 32)
+	if err != nil {
+		panic(err)
+	}
+	return "pbkdf2_sha256$1000$" + hex.EncodeToString(salt) + "$" + hex.EncodeToString(sum)
+})
 
 func (f *fixture) do(t *testing.T, method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
 	t.Helper()

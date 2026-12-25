@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -333,9 +334,11 @@ func TestUpgradeApplyWritesResponseBeforeRestart(t *testing.T) {
 
 	up := f.srv.Upgrader()
 	// 记录"重启被调用的那一刻，响应是否已经写好"。
-	var restarted bool
+	// 重启在 AfterFunc 的 goroutine 里触发，标志位要用 atomic，
+	// 否则 -race 会报（以前确实报过，只是没人跑 -race）。
+	var restarted atomic.Bool
 	up.SetRestartForTest(func() error {
-		restarted = true
+		restarted.Store(true)
 		return nil
 	})
 
@@ -365,10 +368,10 @@ func TestUpgradeApplyWritesResponseBeforeRestart(t *testing.T) {
 
 	// 3) 重启是异步的（给浏览器留时间收完响应），等一下再看。
 	deadline := time.Now().Add(3 * time.Second)
-	for time.Now().Before(deadline) && !restarted {
+	for time.Now().Before(deadline) && !restarted.Load() {
 		time.Sleep(20 * time.Millisecond)
 	}
-	if !restarted {
+	if !restarted.Load() {
 		t.Fatal("响应写完之后应触发重启")
 	}
 

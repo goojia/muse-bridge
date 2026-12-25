@@ -209,8 +209,12 @@ func (s *Store) ResolveToken(ctx context.Context, hash string) (*Bridge, int64, 
 
 // TouchToken 记录令牌最近使用时间，便于后台辨认哪枚在用。
 func (s *Store) TouchToken(ctx context.Context, tokenID, now int64) {
-	// 失败无所谓，不阻塞请求。
-	_, _ = s.db.ExecContext(ctx, `UPDATE bridge_tokens SET last_used_at=? WHERE id=?`, now, tokenID)
+	// 失败无所谓，不阻塞请求。只在超过一分钟没更新时才真正写一行：
+	// 每个带令牌的请求都会走到这里，没必要为一个展示字段每请求写一次库。
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE bridge_tokens SET last_used_at=?
+		  WHERE id=? AND (last_used_at IS NULL OR last_used_at < ?)`,
+		now, tokenID, now-60)
 }
 
 // ListTokens 返回某座桥的全部令牌（含已吊销）。

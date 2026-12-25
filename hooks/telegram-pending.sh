@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
 # 每 5 秒检查桥里是否有待处理消息，有则唤醒 agent 回复。
+# 请求带 wait=4 长轮询：这 4 秒内有新消息入队会立刻返回，
+# 发现延迟从平均 2.5 秒降到近乎实时；没有消息则等满 4 秒返回 0。
 # Muse 里的 hook 名建议用 muse-bridge-pending，与桥详情页的接入提示词保持一致。
 #
 # 只调用匿名的 /pending-count，只返回一个数字，不携带任何令牌。
@@ -22,7 +24,7 @@ if [ -z "$BRIDGE_SLUG" ]; then
   exit 0
 fi
 
-count_url="$BRIDGE_URL/pending-count?bridge=$BRIDGE_SLUG"
+count_url="$BRIDGE_URL/pending-count?bridge=$BRIDGE_SLUG&wait=4"
 
 resp=$(curl --fail --silent --show-error --max-time 10 "$count_url" || true)
 if [ -z "$resp" ]; then

@@ -215,6 +215,8 @@ func (s *Store) GetConversation(ctx context.Context, id int64) (*Conversation, e
 // MessageRow 是后台聊天记录里的一行。
 type MessageRow struct {
 	ID             int64
+	BridgeID       int64
+	ConversationID int64
 	Direction      string
 	TgMessageID    int64
 	ReplyToTgID    int64
@@ -403,16 +405,42 @@ func (s *Store) ExportMessages(ctx context.Context, bridgeID, convID, from, to i
 	return out, rows.Err()
 }
 
-// SearchMessages 全文检索，供后台搜索框使用。
+// SearchMessages 全文检索，供后台搜索页使用。结果新的在前。
+//
+// 关键词 >= 3 个字符走 FTS5 trigram 索引（子串匹配，中文可用）；
+// 更短的关键词 trigram 索引查不了，回退到 LIKE 全表扫描——
+// 短词本来就没法靠索引区分，量大时慢，但结果正确。
 func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword string, limit int) ([]*MessageRow, error) {
 	if limit <= 0 || limit > 200 {
 		limit = 50
 	}
-	kw := "%" + strings.ReplaceAll(strings.ReplaceAll(keyword, "%", `\%`), "_", `\_`) + "%"
-	q := `SELECT m.id, m.conversation_id, m.direction, COALESCE(m.tg_message_id,0),
-	             COALESCE(m.sender_name,''), m.text, m.created_at
-	        FROM messages m WHERE m.text LIKE ? ESCAPE '\'`
-	args := []any{kw}
+	keyword = strings.TrimSpace(keyword)
+	if keyword == "" {
+		return nil, nil
+	}
+
+	var (
+		q    string
+		args []any
+	)
+	if len([]rune(keyword)) >= 3 {
+		// 引号包成短语做子串匹配；内部的引号按 FTS5 规则双写转义。
+		phrase := `"` + strings.ReplaceAll(keyword, `"`, `""`) + `"`
+		q = `SELECT m.id, m.bridge_id, m.conversation_id, m.direction,
+		            COALESCE(m.tg_message_id,0), COALESCE(m.sender_name,''),
+		            m.text, m.created_at
+		       FROM messages_fts f
+		       JOIN messages m ON m.id = f.rowid
+		      WHERE messages_fts MATCH ?`
+		args = []any{phrase}
+	} else {
+		kw := "%" + strings.ReplaceAll(strings.ReplaceAll(keyword, "%", `\%`), "_", `\_`) + "%"
+		q = `SELECT m.id, m.bridge_id, m.conversation_id, m.direction,
+		            COALESCE(m.tg_message_id,0), COALESCE(m.sender_name,''),
+		            m.text, m.created_at
+		       FROM messages m WHERE m.text LIKE ? ESCAPE '\'`
+		args = []any{kw}
+	}
 	if bridgeID > 0 {
 		q += ` AND m.bridge_id=?`
 		args = append(args, bridgeID)
@@ -428,9 +456,8 @@ func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword stri
 	var out []*MessageRow
 	for rows.Next() {
 		var m MessageRow
-		var convID int64
-		if err := rows.Scan(&m.ID, &convID, &m.Direction, &m.TgMessageID, &m.SenderName,
-			&m.Text, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.BridgeID, &m.ConversationID, &m.Direction,
+			&m.TgMessageID, &m.SenderName, &m.Text, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, &m)

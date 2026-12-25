@@ -11,9 +11,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"muse-bridge/internal/domain"
+	"muse-bridge/internal/store"
 	"muse-bridge/internal/tg"
+	"muse-bridge/internal/version"
 )
 
 // Public 返回公网路由：Telegram webhook + Muse 接入 API + 管理后台。
@@ -35,8 +38,22 @@ func (s *Server) Public() http.Handler {
 
 // registerPublic 注册 Telegram webhook 与 Muse 接入 API。
 func (s *Server) registerPublic(mux *http.ServeMux) {
+	// /health 是就绪探针，不只是进程活着：数据库 ping 不通就报 503，
+	// 监控和反代才能据此摘流量；带上版本号便于确认线上跑的是哪一版。
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "service": "muse-bridge"})
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := s.st.DB().PingContext(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]any{
+				"ok": false, "service": "muse-bridge",
+				"version": version.Version, "db": "error",
+			})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"ok": true, "service": "muse-bridge",
+			"version": version.Version, "db": "ok",
+		})
 	})
 
 	// 以下四个端点保持与 v1 Worker 完全一致的路径和响应字段，
@@ -100,34 +117,31 @@ func securityHeaders(next http.Handler) http.Handler {
 // 每次先回收过期租约：v1 的死锁就是因为回收只藏在 /poll 里，
 // 而 /poll 只在 pending>0 时才被调用，agent 崩溃后队列永远不清零。
 func (s *Server) handlePendingCount(w http.ResponseWriter, r *http.Request) {
-	now := s.svc.Now()
-	_, _ = s.svc.Queue.Reap(r.Context(), now)
-
-	var (
-		n   int
-		err error
-	)
+	// 先把桥定下来（令牌优先，其次 slug），长轮询要知道等的是哪座桥。
+	var bridgeID int64
 	token := bearer(r)
 	switch slug := r.URL.Query().Get("bridge"); {
 	case token != "":
-		b, _, rerr := s.st.ResolveToken(r.Context(), hashToken(token))
-		if rerr != nil {
+		b, _, err := s.st.ResolveToken(r.Context(), hashToken(token))
+		if err != nil {
 			writeErr(w, http.StatusUnauthorized, "令牌无效或已吊销")
 			return
 		}
-		n, err = s.svc.Queue.PendingCount(r.Context(), b.ID, now)
+		bridgeID = b.ID
 	case slug != "":
-		b, berr := s.st.GetBridgeBySlug(r.Context(), slug)
-		if berr != nil {
+		b, err := s.st.GetBridgeBySlug(r.Context(), slug)
+		if err != nil {
 			// 404 而不是 0：把 slug 写错时 hook 能立刻看出来，不会被
 			// 一个永远为 0 的数字蒙过去。
 			writeErr(w, http.StatusNotFound, "bridge not found")
 			return
 		}
-		// 暂停的桥不发任务，按 0 报，免得 hook 空转。
-		if b.Status == "active" {
-			n, err = s.svc.Queue.PendingCount(r.Context(), b.ID, now)
+		// 暂停的桥不发任务，按 0 报，免得 hook 空转（也不长轮询）。
+		if b.Status != "active" {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": 0})
+			return
 		}
+		bridgeID = b.ID
 	default:
 		// 既没令牌也没 slug：明确报错。
 		// 返回 400 而不是 401，是因为这不是鉴权问题——带上 bridge 参数
@@ -136,18 +150,51 @@ func (s *Server) handlePendingCount(w http.ResponseWriter, r *http.Request) {
 			"必须指定桥：加 ?bridge=<桥标识> 参数，或带上 Bearer 令牌")
 		return
 	}
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+
+	// wait>0 时长轮询：pending 为 0 就挂起请求，新消息入队立刻返回，
+	// hook 不必等下一个 5 秒周期，消息发现延迟从平均 2.5 秒降到近乎实时。
+	// 上限 55 秒，留给中间层（反代、hook 的 curl --max-time）自己决定更短。
+	wait := waitSeconds(r)
+	deadline := time.Now().Add(wait)
+	for {
+		// 先拿通知 channel 再查数，顺序反了会丢通知（见 BridgeChanged）。
+		changed := s.svc.BridgeChanged(bridgeID)
+		now := s.svc.Now()
+		_, _ = s.svc.Queue.Reap(r.Context(), now)
+		n, err := s.svc.Queue.PendingCount(r.Context(), bridgeID, now)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		remain := time.Until(deadline)
+		if n > 0 || remain <= 0 {
+			writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": n})
+			return
+		}
+		select {
+		case <-changed:
+		case <-time.After(remain):
+		case <-r.Context().Done():
+			return
+		}
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "pending": n})
+}
+
+// waitSeconds 解析长轮询参数 wait（秒），钳制在 0..55。
+func waitSeconds(r *http.Request) time.Duration {
+	v := intParam(r.URL.Query().Get("wait"), 0)
+	if v < 0 {
+		v = 0
+	}
+	if v > 55 {
+		v = 55
+	}
+	return time.Duration(v) * time.Second
 }
 
 // handlePoll 认领一批消息。
 func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	b := bridgeFrom(r.Context())
-	now := s.svc.Now()
-	_, _ = s.svc.Queue.Reap(r.Context(), now)
 
 	q := r.URL.Query()
 	limit := intParam(q.Get("limit"), 5)
@@ -160,10 +207,35 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		histLimit = 100
 	}
 
-	msgs, leaseID, err := s.svc.Queue.Claim(r.Context(), b.ID, int64(limit), lease, now)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
+	// wait>0 时长轮询：队列为空就挂起，新消息入队立刻认领返回。
+	// 不带 wait 时行为与以前完全一致（立刻返回空数组）。
+	wait := waitSeconds(r)
+	deadline := time.Now().Add(wait)
+	var (
+		msgs    []domain.ClaimedMessage
+		leaseID string
+		now     int64
+	)
+	for {
+		changed := s.svc.BridgeChanged(b.ID)
+		now = s.svc.Now()
+		_, _ = s.svc.Queue.Reap(r.Context(), now)
+		var err error
+		msgs, leaseID, err = s.svc.Queue.Claim(r.Context(), b.ID, int64(limit), lease, now)
+		if err != nil {
+			writeErr(w, http.StatusInternalServerError, err.Error())
+			return
+		}
+		remain := time.Until(deadline)
+		if len(msgs) > 0 || remain <= 0 {
+			break
+		}
+		select {
+		case <-changed:
+		case <-time.After(remain):
+		case <-r.Context().Done():
+			return
+		}
 	}
 
 	out := make([]map[string]any, 0, len(msgs))
@@ -180,6 +252,29 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 				})
 			}
 		}
+	}
+
+	// history 按会话缓存：一批消息常来自同一会话，以前每条都单独查一次
+	// 历史（N+1），同一份数据查好几遍。现在每会话只查一次（取到本批
+	// 最新一条之前、多取一些余量），再按各自的 message_id 切片。
+	histCache := map[int64][]*store.MessageRow{}
+	historyFor := func(m domain.ClaimedMessage) []map[string]any {
+		rows, ok := histCache[m.ConversationID]
+		if !ok {
+			maxID := m.MessageID
+			for _, other := range msgs {
+				if other.ConversationID == m.ConversationID && other.MessageID > maxID {
+					maxID = other.MessageID
+				}
+			}
+			fetched, err := s.st.ListMessages(r.Context(), m.ConversationID, maxID, histLimit+len(msgs)+50)
+			if err != nil {
+				return nil
+			}
+			rows = fetched
+			histCache[m.ConversationID] = rows
+		}
+		return historyItemsFrom(rows, m.MessageID, histLimit)
 	}
 
 	for _, m := range msgs {
@@ -213,7 +308,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		// 上下文：把这条之前的同会话消息（旧→新）一并给出，Muse 才有多轮对话记忆。
 		// history=0 可关闭；默认 20 条。
 		if histLimit > 0 {
-			row["history"] = s.historyItems(r.Context(), m.ConversationID, m.MessageID, histLimit)
+			row["history"] = historyFor(m)
 		}
 		out = append(out, row)
 	}
@@ -224,15 +319,22 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-// historyItems 取某条消息之前的同会话历史（旧→新），供 /poll 的 history 字段用。
-func (s *Server) historyItems(ctx context.Context, convID, beforeID int64, limit int) []map[string]any {
-	rows, err := s.st.ListMessages(ctx, convID, beforeID, limit)
-	if err != nil {
-		return nil
+// historyItemsFrom 从已取好的会话消息（最新在前）里切出 beforeID 之前的
+// limit 条历史（旧→新），供 /poll 的 history 字段用。
+func historyItemsFrom(rows []*store.MessageRow, beforeID int64, limit int) []map[string]any {
+	picked := make([]*store.MessageRow, 0, limit)
+	for _, m := range rows { // 最新在前
+		if m.ID >= beforeID {
+			continue
+		}
+		picked = append(picked, m)
+		if len(picked) >= limit {
+			break
+		}
 	}
-	out := make([]map[string]any, 0, len(rows))
-	for i := len(rows) - 1; i >= 0; i-- { // ListMessages 是最新在前，history 要旧→新
-		m := rows[i]
+	out := make([]map[string]any, 0, len(picked))
+	for i := len(picked) - 1; i >= 0; i-- { // history 要旧→新
+		m := picked[i]
 		out = append(out, map[string]any{
 			"id": m.ID, "direction": m.Direction, "text": m.Text,
 			"content_kind": m.ContentKind, "content_hint": m.ContentHint,
@@ -302,19 +404,16 @@ func (s *Server) handleAck(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := s.svc.Now()
-	acked := 0
-	for _, id := range body.IDs {
-		job, err := s.st.GetJob(r.Context(), id)
-		if err != nil || job.BridgeID != b.ID {
-			continue
-		}
-		if err := s.svc.Queue.Ack(r.Context(), id, body.LeaseID, now); err == nil {
-			acked++
-			// 回复已送达，立刻收掉"输入中"，别让用户继续看机器人转圈。
-			s.svc.Typing.Stop(id)
-		}
+	ackedIDs, err := s.svc.Queue.AckMany(r.Context(), b.ID, body.IDs, body.LeaseID, now)
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": acked})
+	for _, id := range ackedIDs {
+		// 回复已送达，立刻收掉"输入中"，别让用户继续看机器人转圈。
+		s.svc.Typing.Stop(id)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "acked": len(ackedIDs)})
 }
 
 // handleFail 记录失败并按退避重试。
@@ -424,7 +523,7 @@ func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 		Ack       *bool               `json:"ack"`
 		Media     []domain.MediaInput `json:"media"`
 	}
-	if err := readJSON(r, &body); err != nil {
+	if err := readJSONLimit(r, &body, replyMaxBody); err != nil {
 		writeErr(w, http.StatusBadRequest, "请求体必须是 {id, lease_id, text, mode}")
 		return
 	}

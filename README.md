@@ -177,8 +177,8 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/pending-count?bridge=<slug>` | 待处理数。**可匿名**，hook 用；`bridge` 或令牌必须给一个，两者都没有返回 400 |
-| GET | `/poll?limit=5&lease_seconds=180` | 认领，返回 `messages[]` + `lease_id` |
+| GET | `/pending-count?bridge=<slug>` | 待处理数。**可匿名**，hook 用；`bridge` 或令牌必须给一个，两者都没有返回 400。可加 `wait=<秒>` 长轮询（上限 55）：pending 为 0 时挂起，新消息入队立刻返回 |
+| GET | `/poll?limit=5&lease_seconds=180` | 认领，返回 `messages[]` + `lease_id`。可加 `wait=<秒>` 长轮询（上限 55）：队列为空时挂起，新消息入队立刻认领返回 |
 | POST | `/ack` | `{ids:[], lease_id}` |
 | POST | `/fail` | `{id, lease_id, error}`，指数退避，超限进死信 |
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
@@ -186,6 +186,7 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | GET | `/history?chat_id=<id>&limit=20&before_id=` | 某会话的历史消息（新的在前；`next_before_id` 翻页） |
 | GET | `/media/{id}` | 下载消息里的图片/视频/文件内容（`{id}` 就是 `/poll` 的 `media_url`） |
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode, media?}`，默认自动 ack |
+| GET | `/health` | 就绪探针：`{ok, version, db}`，数据库不通时 503 |
 
 `/poll` 返回的每条消息都带自己的 `lease_id`，避免两批消息混在一起时 ack 用错租约。
 
@@ -241,6 +242,7 @@ agent 都会被叫醒，醒来 `poll` 却只领得到自己那座桥的消息，
 - **总览**：今日消息、待处理、处理中、死信，以及所有桥的状态
 - **桥详情**：接入提示词与令牌（复制 / 轮转）、会话记录、设置（名字、用户 ID、收消息方式、暂停 / 删除）
 - **聊天记录**：按会话看双向消息，带任务状态
+- **搜索**：全文搜索全部聊天记录（FTS5 trigram 索引，子串匹配，中文可用；可按桥过滤）
 - **导出**：按桥 / 会话 / 时间范围导出 CSV（带 BOM，Excel 直接开）或 JSON
 - **死信重放**：修好问题后一键放回队列
 - **账号**：改后台的用户名和密码。账号只由首次访问时创建，env 不参与；

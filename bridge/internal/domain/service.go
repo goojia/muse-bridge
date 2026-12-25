@@ -9,6 +9,7 @@ import (
 	"log"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"muse-bridge/internal/secret"
@@ -28,12 +29,62 @@ type Service struct {
 	Public string // 形如 https://bridge.example.com，用于拼 webhook 地址
 
 	blocked *blockedLog
+
+	// 长轮询通知：每座桥一个广播 channel，新任务入队时关闭并换新，
+	// 挂在 /pending-count?wait= 或 /poll?wait= 上的请求被立刻唤醒。
+	notifyMu sync.Mutex
+	notifyCh map[int64]chan struct{}
 }
 
 // NewService 构造服务。
 func NewService(st *store.Store, q *Queue, box *secret.Box, f *tg.Factory, publicURL string) *Service {
-	return &Service{Store: st, Queue: q, Typing: NewTyping(), Box: box, TG: f, Public: publicURL,
-		Now: func() int64 { return time.Now().Unix() }, blocked: newBlockedLog()}
+	s := &Service{Store: st, Queue: q, Typing: NewTyping(), Box: box, TG: f, Public: publicURL,
+		Now: func() int64 { return time.Now().Unix() }, blocked: newBlockedLog(),
+		notifyCh: map[int64]chan struct{}{}}
+	if q != nil {
+		// 租约回收让任务重新可认领，也要唤醒长轮询的等待者。
+		q.onRelease = s.notifyAll
+	}
+	return s
+}
+
+// BridgeChanged 返回一座桥的"有新任务"广播 channel。
+//
+// 调用方必须先拿到 channel、再查 pending 数、最后才等待：顺序反了的话，
+// 新消息可能在查完数之后、拿到 channel 之前入队，通知就丢了，
+// 请求会白等到超时。
+func (s *Service) BridgeChanged(bridgeID int64) <-chan struct{} {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	if s.notifyCh == nil {
+		s.notifyCh = map[int64]chan struct{}{}
+	}
+	ch, ok := s.notifyCh[bridgeID]
+	if !ok {
+		ch = make(chan struct{})
+		s.notifyCh[bridgeID] = ch
+	}
+	return ch
+}
+
+// NotifyBridge 唤醒所有挂在这座桥长轮询上的请求。
+func (s *Service) NotifyBridge(bridgeID int64) {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	if ch, ok := s.notifyCh[bridgeID]; ok {
+		close(ch)
+		delete(s.notifyCh, bridgeID)
+	}
+}
+
+// notifyAll 唤醒全部桥的等待者（租约回收不知道涉及哪座桥时用）。
+func (s *Service) notifyAll() {
+	s.notifyMu.Lock()
+	defer s.notifyMu.Unlock()
+	for id, ch := range s.notifyCh {
+		close(ch)
+		delete(s.notifyCh, id)
+	}
 }
 
 // Client 解出某座桥的机器人 token 并返回客户端。明文只在内存中存在。
@@ -141,6 +192,10 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 	id, created, err := s.Store.IngestInbound(ctx, in, now)
 	if err != nil {
 		return IngestResult{}, err
+	}
+	if created && verdict.ShouldReply {
+		// 新任务入队：唤醒长轮询，让 hook 不必等下一个 5 秒周期。
+		s.NotifyBridge(b.ID)
 	}
 	return IngestResult{
 		MessageID: id,
@@ -418,6 +473,11 @@ func (s *Service) sendMediaReply(ctx context.Context, b *store.Bridge, client *t
 				decoded, derr := base64.StdEncoding.DecodeString(raw)
 				if derr != nil {
 					return nil, fmt.Errorf("media.data 不是合法 base64: %w", derr)
+				}
+				// Telegram 机器人上传上限 50MB；超了提前给出可读的错误，
+				// 而不是把几十 MB 推到 Telegram 再吃一个含糊的 400。
+				if len(decoded) > 50<<20 {
+					return nil, fmt.Errorf("media.data 解码后 %d 字节，超过 Telegram 50MB 上限", len(decoded))
 				}
 				return client.SendMediaBytes(ctx, job.ChatID, kind, mi.FileName, decoded, capt, 0, mode)
 			}

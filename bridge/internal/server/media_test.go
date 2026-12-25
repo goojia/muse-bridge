@@ -144,3 +144,36 @@ func TestReplyMediaRejectsAmbiguous(t *testing.T) {
 		t.Fatalf("错误信息应提到 media: %s", w.Body)
 	}
 }
+
+// base64 媒体超过 64KB 也要能发：以前 /reply 与其他端点共用 64KB 请求体
+// 上限，约 48KB 以上的文件 base64 后就被截断，契约支持、实际不可用。
+func TestReplyWithLargeBase64Media(t *testing.T) {
+	f := newFixture(t)
+	w := f.do(t, "POST", "/tg/demo", sampleUpdate,
+		map[string]string{"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
+	if w.Code != 200 {
+		t.Fatalf("webhook 返回 %d: %s", w.Code, w.Body)
+	}
+	w = f.do(t, "GET", "/poll?limit=5", "", f.auth())
+	var poll struct {
+		LeaseID  string `json:"lease_id"`
+		Messages []struct {
+			ID int64 `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &poll)
+	if len(poll.Messages) != 1 {
+		t.Fatalf("应认领 1 条: %s", w.Body)
+	}
+	// 200KB 原始数据，base64 后约 267KB，远超旧的 64KB 上限。
+	data := strings.Repeat("QUJD", 50_000) // "ABC" 的 base64 重复，合法编码
+	body := fmt.Sprintf(`{"id":%d,"lease_id":%q,"text":"","media":[{"type":"document","data":%q,"filename":"big.bin"}]}`,
+		poll.Messages[0].ID, poll.LeaseID, data)
+	w = f.do(t, "POST", "/reply", body, f.auth())
+	if w.Code != 200 {
+		t.Fatalf("大 base64 媒体 reply 返回 %d: %s", w.Code, w.Body)
+	}
+	if f.tg.count("sendDocument") != 1 {
+		t.Fatalf("应调用一次 sendDocument，实际 calls=%v", f.tg.calls)
+	}
+}

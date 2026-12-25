@@ -74,6 +74,7 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /conversations/{id}", s.withAdmin(s.handleConversation))
 	mux.HandleFunc("GET /export", s.withAdmin(s.handleExportPage))
+	mux.HandleFunc("GET /search", s.withAdmin(s.handleSearchPage))
 	mux.HandleFunc("POST /jobs/{id}/replay", s.withAdmin(s.handleReplay))
 
 	// 升级：查 GitHub Releases、下载、校验、替换后 exec 重启；也可设定时升级。
@@ -129,11 +130,18 @@ var funcs = template.FuncMap{
 	},
 }
 
+// adminTemplates 只解析一次。模板是 embed 进二进制的，运行时不会变，
+// 以前每次渲染都 ParseFS 全部 13 个模板，纯属重复劳动。
+// html/template 解析后的模板可以并发 Execute，缓存共享是安全的。
+var adminTemplates = sync.OnceValues(func() (*template.Template, error) {
+	return template.New("").Funcs(funcs).ParseFS(tplFS, "templates/*.html")
+})
+
 func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, d pageData) {
 	if d.Flash == "" {
 		d.Flash, d.FlashKind = flashFrom(r)
 	}
-	tpl, err := template.New("").Funcs(funcs).ParseFS(tplFS, "templates/*.html")
+	tpl, err := adminTemplates()
 	if err != nil {
 		http.Error(w, "模板解析失败: "+err.Error(), http.StatusInternalServerError)
 		return
@@ -937,6 +945,34 @@ func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+type searchData struct {
+	Query   string
+	Bridge  int64
+	Bridges []*store.Bridge
+	Results []*store.MessageRow
+}
+
+// handleSearchPage 全文搜索聊天记录（FTS5，见 store.SearchMessages）。
+func (s *Server) handleSearchPage(w http.ResponseWriter, r *http.Request) {
+	bridges, _ := s.st.ListBridges(r.Context())
+	data := searchData{
+		Query:   strings.TrimSpace(r.URL.Query().Get("q")),
+		Bridges: bridges,
+	}
+	data.Bridge, _ = strconv.ParseInt(r.URL.Query().Get("bridge"), 10, 64)
+	if data.Query != "" {
+		results, err := s.st.SearchMessages(r.Context(), data.Bridge, data.Query, 100)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		data.Results = results
+	}
+	s.render(w, r, "search.html", pageData{
+		Title: "搜索", Active: "search", Admin: true, Data: data,
+	})
+}
+
 func (s *Server) handleExportPage(w http.ResponseWriter, r *http.Request) {
 	bridges, _ := s.st.ListBridges(r.Context())
 	if r.URL.Query().Get("format") != "" {
@@ -1027,6 +1063,7 @@ func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
 		s.flashToBridge(w, r, job.BridgeID, "重放失败："+err.Error())
 		return
 	}
+	s.svc.NotifyBridge(job.BridgeID)
 	http.Redirect(w, r, "/bridges/"+strconv.FormatInt(job.BridgeID, 10), http.StatusSeeOther)
 }
 

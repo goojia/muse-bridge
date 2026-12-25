@@ -82,16 +82,29 @@ func writeErr(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]any{"ok": false, "error": msg})
 }
 
-// readJSON 限制体积解析请求体。桥收到的 JSON 都很小，64KB 足够。
+// readJSON 限制体积解析请求体。多数端点的 JSON 都很小，64KB 足够。
 func readJSON(r *http.Request, v any) error {
+	return readJSONLimit(r, v, 64<<10)
+}
+
+// readJSONLimit 同 readJSON，但上限由调用方指定。
+//
+// /reply 必须单独放宽：它可以带 base64 媒体，Telegram 机器人能发的最大文件
+// 是 50MB，base64 后约 67MB。以前所有端点共用 64KB 上限，等于 base64 媒体
+// 超过约 48KB 就发不出去，契约写了支持、实际不可用；超长文本回复同理。
+func readJSONLimit(r *http.Request, v any, maxBytes int64) error {
 	defer r.Body.Close()
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 64<<10))
+	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, maxBytes))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(v); err != nil {
 		return err
 	}
 	return nil
 }
+
+// replyMaxBody 是 /reply 的请求体上限：50MB 文件的 base64（约 67MB）
+// 加上文本与 JSON 开销，取 72MB。
+const replyMaxBody = 72 << 20
 
 // bearer 取出 Authorization: Bearer 后的令牌。
 func bearer(r *http.Request) string {

@@ -1,0 +1,46 @@
+{{template "head" .}}
+<h1>搜索聊天记录</h1>
+<p class="sub">全文搜索所有桥的双向消息（FTS5 索引，子串匹配）。点结果可跳到所在会话。</p>
+
+<form class="card" method="get" action="/search">
+  <label>关键词</label>
+  <input type="search" name="q" value="{{.Data.Query}}" placeholder="输入要找的内容" autofocus>
+
+  <label>桥</label>
+  <select name="bridge">
+    <option value="0">全部桥</option>
+    {{$sel := .Data.Bridge}}
+    {{range .Data.Bridges}}<option value="{{.ID}}" {{if eq .ID $sel}}selected{{end}}>{{.Name}}（{{.Slug}}）</option>{{end}}
+  </select>
+
+  <div class="row" style="margin-top:20px">
+    <button class="btn primary">搜索</button>
+  </div>
+</form>
+
+{{if .Data.Query}}
+<div class="card">
+  <h2>结果（{{len .Data.Results}}）</h2>
+  {{if .Data.Results}}
+  <div class="tw">
+  <table>
+    <thead><tr><th>时间</th><th>方向</th><th>发送者</th><th>内容</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.Results}}
+      <tr>
+        <td class="mono">{{ts .CreatedAt}}</td>
+        <td>{{if eq .Direction "in"}}用户{{else}}回复{{end}}</td>
+        <td>{{.SenderName}}</td>
+        <td style="max-width:420px">{{truncate .Text 200}}</td>
+        <td><a href="/conversations/{{.ConversationID}}">会话</a></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+  {{else}}
+  <div class="empty">没有找到包含「{{.Data.Query}}」的消息。</div>
+  {{end}}
+</div>
+{{end}}
+{{template "foot" .}}
