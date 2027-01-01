@@ -4,7 +4,8 @@ compatibility_date = "2026-12-01"
 workers_dev = true
 
 [vars]
-PUBLIC_URL = "https://muse-bridge.urt.workers.dev"
+PUBLIC_URL = "https://wfr.kdns.fr"
+CF_ZONE_ID = "9fcd1dbb711ed77d86970feae165e942"
 
 [[d1_databases]]
 binding = "DB"

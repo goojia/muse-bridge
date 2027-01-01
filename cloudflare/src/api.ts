@@ -706,7 +706,7 @@ export async function handleApi(env: Env, req: Request, url: URL): Promise<Respo
     const bridge = await getBridgeBySlug(env, slug);
     if (!bridge) return errJson(404, "bridge not found");
     const pending = bridge.status === "active" ? await pendingCount(env, bridge.id) : 0;
-    const maxAge = env.CF_ZONE_ID ? 3600 : 5;
+    const maxAge = env.CF_ZONE_ID && env.CF_PURGE_TOKEN ? 3600 : 15;
     return json({ ok: true, pending }, 200, {
       "Cache-Control": `public, max-age=${maxAge}`,
     });
