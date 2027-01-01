@@ -149,7 +149,8 @@ a:hover{text-decoration:underline}
 header{background:#fff;border-bottom:1px solid var(--line);position:sticky;top:0;z-index:10}
 .wrap{max-width:1080px;margin:0 auto;padding:0 20px}
 .bar{display:flex;align-items:center;gap:20px;height:56px}
-.brand{font-weight:650;letter-spacing:.2px;white-space:nowrap}
+.brand{font-weight:650;letter-spacing:.2px;white-space:nowrap;color:var(--text)}
+.brand:hover{text-decoration:none}
 .brand span{color:var(--muted);font-weight:400;font-size:13px;margin-left:8px}
 nav{display:flex;gap:4px;margin-left:auto;min-width:0;overflow-x:auto;scrollbar-width:none}
 nav::-webkit-scrollbar{display:none}
@@ -290,11 +291,9 @@ interface PageOpts {
 
 function page(opts: PageOpts, body: string): Response {
   const nav: Array<[string, string, string]> = [
-    ["dashboard", "/", "总览"],
-    ["new", "/bridges/new", "新建桥"],
-    ["export", "/export", "导出"],
-    ["backup", "/backup", "备份"],
-    ["account", "/account", "账号"],
+    ["new", "/bridges/new", "搭桥"],
+    ["conversations", "/conversations", "会话"],
+    ["settings", "/settings", "设置"],
   ];
   const navHtml = nav
     .map(([key, href, label]) => `<a href="${href}" class="${opts.active === key ? "on" : ""}">${label}</a>`)
@@ -312,10 +311,8 @@ function page(opts: PageOpts, body: string): Response {
 </head>
 <body>
 <header><div class="wrap bar">
-<div class="brand">Muse Bridge<span>Telegram ↔ Muse</span></div>
-<nav>${navHtml}
-<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="${esc(opts.csrf)}"><button class="btn" style="padding:6px 10px">退出</button></form>
-</nav>
+<a class="brand" href="/">Muse Bridge<span>Telegram ↔ Muse</span></a>
+<nav>${navHtml}</nav>
 </div></header>
 <main class="wrap">
 ${flashHtml}
@@ -448,7 +445,7 @@ function loginPage(error = ""): Response {
     "登录",
     `<form class="box" method="post" action="/login">
 <h1>Muse Bridge</h1>
-<p>输入管理员账号，管理桥、令牌和聊天记录</p>
+<p>管理员登录</p>
 ${error ? `<div class="err">${esc(error)}</div>` : ""}
 <label>用户名</label>
 <input type="text" name="username" autocomplete="username" autofocus required>
@@ -464,7 +461,7 @@ function setupPage(error = "", username = ""): Response {
     "创建管理员",
     `<form class="box" method="post" action="/setup">
 <h1>创建管理员</h1>
-<p>这台实例还没有账号。设一个用户名和密码，之后用它登录后台。</p>
+<p>设一个管理员账号。</p>
 ${error ? `<div class="err">${esc(error)}</div>` : ""}
 <label>用户名</label>
 <input type="text" name="username" value="${esc(username)}" autocomplete="username" pattern="[A-Za-z0-9._\\-]{3,32}" required autofocus>
@@ -472,7 +469,7 @@ ${error ? `<div class="err">${esc(error)}</div>` : ""}
 <input type="password" name="password" autocomplete="new-password" minlength="8" required>
 <label>再输一次密码</label>
 <input type="password" name="password2" autocomplete="new-password" minlength="8" required>
-<p class="hint">密码至少 8 位。没有默认账号，也没有找回邮件——忘了只能改数据库重置。</p>
+<p class="hint">密码至少 8 位，忘了只能改数据库重置。</p>
 <button type="submit">创建并进入</button>
 </form>`,
   );
@@ -597,7 +594,7 @@ Muse 回复带图片/音频时会内联返回，视频/文件给 download_path�
 连上后先发一条测试消息确认能收到回复，再开始正式使用。`;
 }
 
-// ---------- 总览 ----------
+// ---------- 首页（桥列表） ----------
 
 interface DeadJob {
   job_id: number;
@@ -662,9 +659,8 @@ async function dashboardPage(env: Env, req: Request): Promise<Response> {
     ? `<ul class="list">${bridges
         .map((b) => `<li><a href="/bridges/${b.id}">${esc(b.name)}</a></li>`)
         .join("")}</ul>`
-    : `<div class="empty">还没有桥。点右上角「新建桥」，填入机器人 token 就能开一座。</div>`;
-  const body = `<h1>总览</h1>
-<p class="sub">每座桥有独立的机器人、令牌和聊天记录，运行在 Cloudflare Workers 上。</p>
+    : `<div class="empty">还没有桥。点顶部「搭桥」开一座。</div>`;
+  const body = `<h1>桥</h1>
 <div class="grid stats" style="margin-bottom:18px">
 <div class="stat"><b>${counts?.today ?? 0}</b><span>今日消息</span></div>
 <div class="stat"><b>${counts?.pending ?? 0}</b><span>待处理</span></div>
@@ -672,21 +668,17 @@ async function dashboardPage(env: Env, req: Request): Promise<Response> {
 <div class="stat"><b>${counts?.dead ?? 0}</b><span>死信</span></div>
 </div>
 <div class="card">
-<div class="row" style="justify-content:space-between;margin-bottom:12px">
-<h2 style="margin:0">桥</h2>
-<a class="btn primary" href="/bridges/new">新建桥</a>
-</div>
 ${bridgeList}
 </div>
 ${
   dead.length
     ? `<div class="card"><h2>死信</h2>
-<p class="sub" style="margin-bottom:10px">这些消息重试到上限仍未成功。先检查 Muse 和网络，再点重放。</p>
+<p class="sub" style="margin-bottom:10px">重试到上限仍失败，检查后点重放。</p>
 ${deadTable(dead, csrf, true)}</div>`
     : ""
 }`;
   return page(
-    { title: "总览", active: "dashboard", csrf, flash: readFlash(req), cookies },
+    { title: "桥", active: "", csrf, flash: readFlash(req), cookies },
     body,
   );
 }
@@ -703,12 +695,12 @@ function startOfTodayShanghai(): number {
   return Math.floor(Date.parse(`${parts}T00:00:00+08:00`) / 1000);
 }
 
-// ---------- 新建桥 ----------
+// ---------- 搭桥 ----------
 
 function newBridgePage(req: Request): Response {
   const { csrf, cookies } = ensureCSRF(req);
-  const body = `<h1>新建桥</h1>
-<p class="sub">一座桥连接一个 Telegram 机器人和一个 Muse 实例。机器人 token 会加密存储，Muse 永远看不到它。</p>
+  const body = `<h1>搭桥</h1>
+<p class="sub">一个机器人 + 一个 Muse。token 加密存储。</p>
 <form class="card" method="post" action="/bridges">${csrfField(csrf)}
 <label>桥名字</label>
 <input type="text" name="name" placeholder="例如：小助手 / 客服一号" required>
@@ -716,13 +708,13 @@ function newBridgePage(req: Request): Response {
 <input type="text" name="bot_token" placeholder="123456789:AA..." required autocomplete="off">
 <label>允许的 Telegram 用户 ID（可留空，逗号分隔，私聊 @userinfobot 获取ID）。</label>
 <input type="text" name="allowed_user_ids" placeholder="留空 = 谁都不收，建好后在详情页填" inputmode="numeric">
-<p class="sub" style="margin:6px 0 0">接收方式固定 webhook：建桥时自动向 Telegram 注册回调地址。Muse 侧固定用 <code>/pending-count</code> + <code>/poll</code> 拉取。</p>
+<p class="sub" style="margin:6px 0 0">建桥时自动注册 webhook。</p>
 <div class="row" style="margin-top:20px">
 <button class="btn primary" type="submit">创建并校验 token</button>
 <a class="btn" href="/">取消</a>
 </div>
 </form>`;
-  return page({ title: "新建桥", active: "new", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "搭桥", active: "new", csrf, flash: readFlash(req), cookies }, body);
 }
 
 async function issueToken(env: Env, bridgeId: number, label: string): Promise<number> {
@@ -861,15 +853,6 @@ async function bridgeDetailPage(
     }
     break;
   }
-  const { results: convs } = await env.DB.prepare(
-    `SELECT c.*,
-       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
-       (SELECT COUNT(*) FROM jobs j JOIN messages m ON m.id=j.message_id
-         WHERE m.conversation_id=c.id AND j.status IN ('pending','processing')) AS pending_count
-       FROM conversations c WHERE c.bridge_id=? ORDER BY c.last_message_at DESC LIMIT 100`,
-  )
-    .bind(bridge.id)
-    .all<ConversationRow>();
   const dead = await listDeadJobs(env, bridge.id, 20);
   let blocked: BlockedNotice | null = null;
   const blockedRaw = await getSetting(env, `blocked:${bridge.id}`);
@@ -891,8 +874,8 @@ async function bridgeDetailPage(
     tokenPlain
       ? `<div class="token" id="${id}">${esc(tokenPlain)}</div><p class="sub" style="margin:8px 0 0">${note}</p>`
       : tokenLegacy
-        ? `<div class="token" style="color:var(--muted)">这枚令牌签发得比「随时可复制」早，当时只存了摘要，明文已经找不回来。点「轮转令牌」换一枚新的。</div>`
-        : `<div class="empty" style="padding:8px 0">还没有令牌，现在无法接入。点「轮转令牌」生成一枚。</div>`;
+        ? `<div class="token" style="color:var(--muted)">旧令牌只存了摘要，无法显示。点「轮转令牌」换新的。</div>`
+        : `<div class="empty" style="padding:8px 0">还没有令牌，点「轮转令牌」生成。</div>`;
 
   const body = `<h1>${esc(bridge.name)}</h1>
 <p class="sub">
@@ -904,9 +887,8 @@ ${
   !bridge.allowed_user_ids
     ? `<div class="card" style="border-color:#bfd3ff;background:var(--accent-weak)">
 <h2>还没设置允许名单</h2>
-<p class="sub" style="margin:0">允许名单为空时谁的消息都不会被接收，也不会自动绑定第一个发消息的人。
-在下面「设置」里填上你的 Telegram 用户 ID（私聊 @userinfobot 可查）；
-先给机器人发一条消息，这里会显示被拦下的发送者 ID，照着填即可。</p>
+<p class="sub" style="margin:0">名单为空谁都不收。在下面填你的 Telegram 用户 ID；
+先给机器人发一条，这里会显示被拦下的 ID。</p>
 </div>`
     : ""
 }
@@ -916,10 +898,10 @@ ${
 <h2>刚拦下一条消息</h2>
 <p class="sub" style="margin:0 0 6px">${esc(ts(blocked.at))} 收到${esc(blocked.name || "未知用户")}${
         blocked.username ? `（@${esc(blocked.username)}）` : ""
-      }的消息，因为${blocked.user_id ? `用户 ID <code>${blocked.user_id}</code> ` : ""}不在允许列表里，已丢弃、没有入库。</p>
+      }的消息${blocked.user_id ? `（ID <code>${blocked.user_id}</code>）` : ""}不在允许名单，已丢弃。</p>
 <p class="sub" style="margin:0">${
         bridge.allowed_user_ids
-          ? `当前只允许 <code>${esc(bridge.allowed_user_ids)}</code>。如果这是你，把 ID 加进下面的列表。`
+          ? `当前只允许 <code>${esc(bridge.allowed_user_ids)}</code>，是你就把 ID 加进去。`
           : "把这个 ID 填进下面的允许列表即可。"
       }</p>
 </div>`
@@ -927,8 +909,7 @@ ${
 }
 <div class="card" style="border-color:#bfd3ff">
 <h2>${justCreated ? "桥已创建，接下来交给 Muse" : "接入 Muse"}</h2>
-<p class="sub" style="margin:0 0 4px">下面两段分开复制。第一段是接入说明，含这座桥的地址，可以直接转发；
-令牌单独一段，不放进提示词里——提示词经常被转手，令牌不该跟着走。</p>
+<p class="sub" style="margin:0 0 4px">提示词和令牌分开复制，令牌不要转发。</p>
 <div class="copyhead first">
 <p class="lbl">① 接入提示词（发给 Muse）</p>
 <button type="button" class="btn copybtn" data-copy="prompt">复制提示词</button>
@@ -944,13 +925,12 @@ ${tokenPlain ? `<button type="button" class="btn copybtn" data-copy="token">复�
 <form method="post" action="/bridges/${bridge.id}/tokens/rotate" style="margin:0">${csrfField(csrf)}<button class="btn copybtn">轮转令牌</button></form>
 </div>
 </div>
-${tokenBlock("token", "令牌在这页随时能再复制一次。怀疑泄露就点「轮转令牌」：新令牌立刻生效，旧的全部作废，Muse 那边换上新的就能继续收。")}
+${tokenBlock("token", "怀疑泄露就轮转：旧令牌立即作废。")}
 </div>
 
 <div class="card" style="border-color:#bfd3ff">
 <h2>接入 MCP</h2>
-<p class="sub" style="margin:0 0 4px">给外部 AI 或工具用：连上 <code>${esc(base)}/mcp</code>（Streamable HTTP）就能给 Muse 发消息并同步等回复，
-回复直接回给调用方，不经过 Telegram。同样分两段复制，提示词不含令牌。</p>
+<p class="sub" style="margin:0 0 4px">外部 AI 连 <code>${esc(base)}/mcp</code> 给 Muse 发消息，回复不经 Telegram。</p>
 <div class="copyhead first">
 <p class="lbl">① MCP 接入提示词（发给要接入的 AI / 工具）</p>
 <button type="button" class="btn copybtn" data-copy="mcp-prompt">复制提示词</button>
@@ -963,24 +943,7 @@ ${tokenBlock("token", "令牌在这页随时能再复制一次。怀疑泄露就
 <p class="lbl">② MCP 令牌（与桥令牌同一枚）${tokenLegacy ? ` <span class="pill mute">旧令牌无法显示</span>` : ""}</p>
 ${tokenPlain ? `<button type="button" class="btn copybtn" data-copy="mcp-token">复制令牌</button>` : ""}
 </div>
-${tokenBlock("mcp-token", "鉴权方式：<code>Authorization: Bearer &lt;令牌&gt;</code>。持有令牌就能给 Muse 发消息，不要发给不信任的工具；怀疑泄露就在上面「接入 Muse」里轮转，MCP 和 Muse 一起换新。")}
-</div>
-
-<div class="card">
-<h2>会话</h2>
-${
-  convs.length
-    ? `<ul class="list">${convs
-        .map(
-          (c) => `<li><div class="grow">
-<a href="/conversations/${c.id}">${esc(c.title || c.chat_id)}</a>
-<span class="pill mute">${esc(c.chat_type)}</span>
-${c.pending_count ? `<span class="pill warn">待处理 ${c.pending_count}</span>` : ""}
-</div><span style="color:var(--muted);font-size:12px">${c.message_count} 条 · ${esc(ts(c.last_message_at))}</span></li>`,
-        )
-        .join("")}</ul>`
-    : `<div class="empty">还没有收到消息。把机器人拉进对话，发一条试试。</div>`
-}
+${tokenBlock("mcp-token", "<code>Authorization: Bearer &lt;令牌&gt;</code>，与桥令牌同一枚。")}
 </div>
 
 ${
@@ -996,10 +959,7 @@ ${
 <input type="text" name="name" value="${esc(bridge.name)}" required>
 <label>允许的 Telegram 用户 ID</label>
 <input type="text" name="allowed_user_ids" value="${esc(bridge.allowed_user_ids || "")}" inputmode="numeric">
-<p class="sub" style="margin:6px 0 0">只有这些 ID 发来的消息才会被接收，其他人发的直接丢弃。
-留空保存表示谁都不收（不会自动绑定第一个发消息的人）。
-多个 ID 用逗号隔开，可私聊 <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a> 查自己的。</p>
-<p class="sub" style="margin:6px 0 0">接收方式固定 webhook，保存设置时会重新向 Telegram 注册回调地址。</p>
+<p class="sub" style="margin:6px 0 0">只收这些 ID，逗号分隔，留空谁都不收。查 ID 私聊 <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a>。保存时重注册 webhook。</p>
 <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
 </form>
 <div class="row danger-zone">
@@ -1011,11 +971,11 @@ ${
 }
 </form>
 <a class="btn danger" href="/bridges/${bridge.id}/delete">删除</a>
-<span class="sub" style="margin:0">删除会连同该桥的全部会话、消息、令牌一起清掉，不可恢复。</span>
+<span class="sub" style="margin:0">删除连同会话、消息、令牌一起清掉，不可恢复。</span>
 </div>
 </div>`;
   return page(
-    { title: bridge.name, active: "dashboard", csrf, flash: readFlash(req), cookies },
+    { title: bridge.name, active: "", csrf, flash: readFlash(req), cookies },
     body,
   );
 }
@@ -1080,14 +1040,13 @@ function deleteConfirmPage(req: Request, bridge: BridgeRow): Response {
 <div class="card" style="border-color:#f3c7c7">
 <h2 style="color:var(--err)">确认删除</h2>
 <p>即将删除 <strong>${esc(bridge.name)}</strong>（<code>${esc(bridge.slug)}</code>）。</p>
-<p class="sub">该桥的全部会话、消息、令牌、待办任务会一并删除，<strong>不可恢复</strong>。
-如果只是想停掉它，返回上一页点「暂停」即可，数据都会保留。</p>
+<p class="sub">会话、消息、令牌一并删除，<strong>不可恢复</strong>。只想停用就返回点「暂停」。</p>
 <form method="post" action="/bridges/${bridge.id}/delete">${csrfField(csrf)}
 <button class="btn danger">确认删除</button>
 <a class="btn" href="/bridges/${bridge.id}">取消</a>
 </form>
 </div>`;
-  return page({ title: "删除桥", active: "dashboard", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "删除桥", active: "", csrf, flash: readFlash(req), cookies }, body);
 }
 
 async function deleteBridge(env: Env, bridge: BridgeRow): Promise<Response> {
@@ -1190,7 +1149,55 @@ ${prevId ? `· <a href="/conversations/${conv.id}?before=${prevId}">更早</a>` 
 ${rows.length ? `<div class="chat">${bubbles}</div>` : `<div class="empty">这段对话还没有消息。</div>`}
 </div>
 ${before ? `<p><a href="/conversations/${conv.id}">回到最新</a></p>` : ""}`;
-  return page({ title, active: "dashboard", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title, active: "conversations", csrf, flash: readFlash(req), cookies }, body);
+}
+
+
+// ---------- 会话列表 ----------
+
+interface ConvListRow extends ConversationRow {
+  bridge_name: string;
+  message_count: number;
+  pending_count: number;
+}
+
+async function conversationsPage(env: Env, req: Request): Promise<Response> {
+  const { csrf, cookies } = ensureCSRF(req);
+  const { results: convs } = await env.DB.prepare(
+    `SELECT c.*, b.name AS bridge_name,
+       (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
+       (SELECT COUNT(*) FROM jobs j JOIN messages m ON m.id=j.message_id
+         WHERE m.conversation_id=c.id AND j.status IN ('pending','processing')) AS pending_count
+       FROM conversations c JOIN bridges b ON b.id=c.bridge_id
+       ORDER BY c.last_message_at DESC LIMIT 200`,
+  ).all<ConvListRow>();
+  const body = `<h1>会话</h1>
+<div class="card">
+${
+  convs.length
+    ? `<ul class="list">${convs
+        .map(
+          (c) => `<li><div class="grow">
+<a href="/conversations/${c.id}">${esc(c.title || c.chat_id)}</a>
+<span class="pill mute">${esc(c.bridge_name)}</span>
+<span class="pill mute">${esc(c.chat_type)}</span>
+${c.pending_count ? `<span class="pill warn">待处理 ${c.pending_count}</span>` : ""}
+</div><span style="color:var(--muted);font-size:12px">${c.message_count} 条 · ${esc(ts(c.last_message_at))}</span></li>`,
+        )
+        .join("")}</ul>`
+    : `<div class="empty">还没有会话。给机器人发一条消息试试。</div>`
+}
+</div>
+<div class="card">
+<div class="row" style="gap:10px">
+<a class="btn" href="/export">导出</a>
+<a class="btn" href="/backup">备份</a>
+</div>
+</div>`;
+  return page(
+    { title: "会话", active: "conversations", csrf, flash: readFlash(req), cookies },
+    body,
+  );
 }
 
 // ---------- 导出 ----------
@@ -1201,7 +1208,7 @@ async function exportPage(env: Env, req: Request): Promise<Response> {
     "SELECT * FROM bridges ORDER BY id",
   ).all<BridgeRow>();
   const body = `<h1>导出聊天记录</h1>
-<p class="sub">按桥、会话或时间范围导出。CSV 用 UTF-8 BOM，Excel 直接打开不会乱码。</p>
+<p class="sub">按桥、会话、时间导出 CSV / JSON。</p>
 <form class="card" method="get" action="/export/download">
 <label>桥</label>
 <select name="bridge_id">
@@ -1219,7 +1226,7 @@ ${bridges.map((b) => `<option value="${b.id}">${esc(b.name)}（${esc(b.slug)}）
 <button class="btn" name="format" value="json">下载 JSON</button>
 </div>
 </form>`;
-  return page({ title: "导出", active: "export", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "导出", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
 }
 
 // parseExportTime 解析导出时间范围（上海时区）；纯日期的结束时间含当天。
@@ -1364,8 +1371,7 @@ async function backupPage(env: Env, req: Request): Promise<Response> {
     )
     .join("");
   const body = `<h1>备份</h1>
-<p class="sub">每天自动把昨天的聊天记录归档成 JSONL.gz 存进 R2（免费额度 10GB），
-归档完成且超过保留天数后清理 D1 里的旧记录。Cloudflare 版不做 S3/WebDAV 外部备份。</p>
+<p class="sub">每天自动归档到 R2，超期记录从 D1 清理。</p>
 <div class="card">
 <div class="row" style="justify-content:space-between;margin-bottom:12px">
 <h2 style="margin:0">归档状态</h2>
@@ -1376,17 +1382,17 @@ ${
     ? `<div class="tw"><table>
 <thead><tr><th>日期</th><th>记录数</th><th>字节</th><th>归档时间</th><th>状态</th><th>清理时间</th><th>错误</th></tr></thead>
 <tbody>${rows}</tbody></table></div>`
-    : `<div class="empty">还没有归档记录。点「立即归档」手动跑一次，或等每天的定时任务。</div>`
+    : `<div class="empty">还没有归档记录。</div>`
 }
 </div>
 <form class="card" method="post" action="/backup/settings">${csrfField(csrf)}
 <h2>归档设置</h2>
 <label>本地记录保留天数</label>
 <input type="text" name="retention_days" value="${esc(retention)}" inputmode="numeric">
-<p class="sub" style="margin:6px 0 0">归档到 R2 后，超过这个天数的聊天记录会从 D1 清理；R2 里的归档文件一直保留。</p>
+<p class="sub" style="margin:6px 0 0">超期的记录从 D1 清理，R2 归档保留。</p>
 <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
 </form>`;
-  return page({ title: "备份", active: "backup", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "备份", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
 }
 
 async function backupRun(env: Env): Promise<Response> {
@@ -1412,28 +1418,31 @@ async function backupSettings(env: Env, form: FormData): Promise<Response> {
   return flashRedirect("/backup", "ok", "已保存");
 }
 
-// ---------- 账号 ----------
+// ---------- 设置（账号 + 退出） ----------
 
 async function accountPage(env: Env, req: Request): Promise<Response> {
   const { csrf, cookies } = ensureCSRF(req);
   const admin = await currentAdmin(env);
   if (!admin) return new Response("账号不存在", { status: 500 });
-  const body = `<h1>账号</h1>
-<p class="sub">这里是登录后台用的账号。改密码要用新密码重新登录。</p>
+  const body = `<h1>设置</h1>
+<h2>账号</h2>
 <form class="card" method="post" action="/account/password">${csrfField(csrf)}
 <label>用户名</label>
 <input type="text" name="username" value="${esc(admin.username)}" required autocomplete="username">
 <label>当前密码</label>
 <input type="password" name="current_password" required autocomplete="current-password">
-<p class="sub" style="margin:6px 0 0">改任何一项都要先验当前密码，免得会话被别人拿去直接换掉钥匙。</p>
 <label>新密码（留空表示不改）</label>
 <input type="password" name="password" autocomplete="new-password">
 <label>再输一次新密码</label>
 <input type="password" name="password2" autocomplete="new-password">
-<p class="sub" style="margin:6px 0 0">至少 8 位。改完之后所有设备上的登录都会失效，包括当前这个。</p>
+<p class="sub" style="margin:6px 0 0">至少 8 位，改完所有登录失效。</p>
 <div class="row" style="margin-top:18px"><button class="btn primary">保存</button></div>
-</form>`;
-  return page({ title: "账号", active: "account", csrf, flash: readFlash(req), cookies }, body);
+</form>
+<div class="card">
+<h2>退出</h2>
+<form method="post" action="/logout" style="margin:0">${csrfField(csrf)}<button class="btn">退出登录</button></form>
+</div>`;
+  return page({ title: "设置", active: "settings", csrf, flash: readFlash(req), cookies }, body);
 }
 
 function validateAdminUsername(name: string): string | null {
@@ -1449,16 +1458,16 @@ async function accountSave(env: Env, form: FormData): Promise<Response> {
   if (!admin) return new Response("账号不存在", { status: 500 });
   const current = String(form.get("current_password") ?? "");
   if (!(await verifyPassword(current, admin.password_hash))) {
-    return flashRedirect("/account", "err", "当前密码不对，没有做任何修改");
+    return flashRedirect("/settings", "err", "当前密码不对，没有做任何修改");
   }
   const username = String(form.get("username") ?? "").trim();
   const nameErr = validateAdminUsername(username);
-  if (nameErr) return flashRedirect("/account", "err", nameErr);
+  if (nameErr) return flashRedirect("/settings", "err", nameErr);
   const newPass = String(form.get("password") ?? "");
   if (newPass) {
-    if (newPass.length < 8) return flashRedirect("/account", "err", "新密码至少 8 位");
+    if (newPass.length < 8) return flashRedirect("/settings", "err", "新密码至少 8 位");
     if (newPass !== String(form.get("password2") ?? "")) {
-      return flashRedirect("/account", "err", "两次输入的新密码不一致");
+      return flashRedirect("/settings", "err", "两次输入的新密码不一致");
     }
   }
   const hash = newPass ? await hashPassword(newPass) : admin.password_hash;
@@ -1468,9 +1477,9 @@ async function accountSave(env: Env, form: FormData): Promise<Response> {
       .run();
   } catch (e) {
     if (String(e).includes("UNIQUE")) {
-      return flashRedirect("/account", "err", "这个用户名已经被占用了");
+      return flashRedirect("/settings", "err", "这个用户名已经被占用了");
     }
-    return flashRedirect("/account", "err", `保存失败：${e instanceof Error ? e.message : e}`);
+    return flashRedirect("/settings", "err", `保存失败：${e instanceof Error ? e.message : e}`);
   }
   if (newPass) {
     // 密码变了，所有旧 cookie 一律作废，包括当前这个。
@@ -1481,7 +1490,7 @@ async function accountSave(env: Env, form: FormData): Promise<Response> {
       flashCookie("ok", "密码已更新，请用新密码登录"),
     ]);
   }
-  return flashRedirect("/account", "ok", "已保存");
+  return flashRedirect("/settings", "ok", "已保存");
 }
 
 // ---------- 路由 ----------
@@ -1520,6 +1529,8 @@ export async function handleAdmin(env: Env, req: Request, url: URL): Promise<Res
     path === "/" ||
     path === "/bridges/new" ||
     path === "/bridges" ||
+    path === "/conversations" ||
+    path === "/settings" ||
     path === "/export" ||
     path === "/export/download" ||
     path === "/backup" ||
@@ -1551,7 +1562,9 @@ export async function handleAdmin(env: Env, req: Request, url: URL): Promise<Res
   if (path === "/backup" && method === "GET") return backupPage(env, req);
   if (path === "/backup/run" && method === "POST") return backupRun(env);
   if (path === "/backup/settings" && method === "POST") return backupSettings(env, form!);
-  if (path === "/account" && method === "GET") return accountPage(env, req);
+  if (path === "/conversations" && method === "GET") return conversationsPage(env, req);
+  if (path === "/settings" && method === "GET") return accountPage(env, req);
+  if (path === "/account" && method === "GET") return redirect("/settings");
   if (path === "/account/password" && method === "POST") return accountSave(env, form!);
   if (convMatch && method === "GET") {
     return conversationPage(env, req, url, parseInt(convMatch[1], 10));
