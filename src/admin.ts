@@ -292,7 +292,6 @@ interface PageOpts {
 function page(opts: PageOpts, body: string): Response {
   const nav: Array<[string, string, string]> = [
     ["new", "/bridges/new", "搭桥"],
-    ["conversations", "/conversations", "会话"],
     ["settings", "/settings", "设置"],
   ];
   const navHtml = nav
@@ -642,9 +641,6 @@ ${withChat ? `<td>${esc(j.chat_title || j.chat_id)}</td>` : ""}
 
 async function dashboardPage(env: Env, req: Request): Promise<Response> {
   const { csrf, cookies } = ensureCSRF(req);
-  const { results: bridges } = await env.DB.prepare(
-    "SELECT * FROM bridges ORDER BY id",
-  ).all<BridgeRow>();
   const counts = await env.DB.prepare(
     `SELECT
        (SELECT COUNT(*) FROM jobs WHERE status='pending' AND next_retry_at<=?) AS pending,
@@ -655,11 +651,6 @@ async function dashboardPage(env: Env, req: Request): Promise<Response> {
     .bind(nowSec(), startOfTodayShanghai())
     .first<{ pending: number; processing: number; dead: number; today: number }>();
   const dead = await listDeadJobs(env, 0, 20);
-  const bridgeList = bridges.length
-    ? `<ul class="list">${bridges
-        .map((b) => `<li><a href="/bridges/${b.id}">${esc(b.name)}</a></li>`)
-        .join("")}</ul>`
-    : `<div class="empty">还没有桥。点顶部「搭桥」开一座。</div>`;
   const body = `<h1>桥</h1>
 <div class="grid stats" style="margin-bottom:18px">
 <div class="stat"><b>${counts?.today ?? 0}</b><span>今日消息</span></div>
@@ -667,9 +658,7 @@ async function dashboardPage(env: Env, req: Request): Promise<Response> {
 <div class="stat"><b>${counts?.processing ?? 0}</b><span>处理中</span></div>
 <div class="stat"><b>${counts?.dead ?? 0}</b><span>死信</span></div>
 </div>
-<div class="card">
-${bridgeList}
-</div>
+${await conversationsCard(env)}
 ${
   dead.length
     ? `<div class="card"><h2>死信</h2>
@@ -1150,7 +1139,7 @@ ${prevId ? `· <a href="/conversations/${conv.id}?before=${prevId}">更早</a>` 
 ${rows.length ? `<div class="chat">${bubbles}</div>` : `<div class="empty">这段对话还没有消息。</div>`}
 </div>
 ${before ? `<p><a href="/conversations/${conv.id}">回到最新</a></p>` : ""}`;
-  return page({ title, active: "conversations", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title, active: "", csrf, flash: readFlash(req), cookies }, body);
 }
 
 
@@ -1173,8 +1162,8 @@ interface ConvListRow extends ConversationRow {
   pending_count: number;
 }
 
-async function conversationsPage(env: Env, req: Request): Promise<Response> {
-  const { csrf, cookies } = ensureCSRF(req);
+// 会话卡：一座桥一行，桥名在前，后跟各平台会话。首页使用。
+async function conversationsCard(env: Env): Promise<string> {
   const { results: bridges } = await env.DB.prepare(
     "SELECT id, name FROM bridges ORDER BY id",
   ).all<{ id: number; name: string }>();
@@ -1205,14 +1194,9 @@ async function conversationsPage(env: Env, req: Request): Promise<Response> {
       return `<li><div class="grow"><a href="/bridges/${b.id}"><strong>${esc(b.name)}</strong></a><span style="color:var(--muted)">：</span>${links}</div></li>`;
     })
     .join("");
-  const body = `<h1>会话</h1>
-<div class="card">
+  return `<div class="card">
 ${bridges.length ? `<ul class="list">${rows}</ul>` : `<div class="empty">还没有桥。点顶部「搭桥」开一座。</div>`}
 </div>`;
-  return page(
-    { title: "会话", active: "conversations", csrf, flash: readFlash(req), cookies },
-    body,
-  );
 }
 
 // ---------- 导出 ----------
@@ -1573,7 +1557,7 @@ export async function handleAdmin(env: Env, req: Request, url: URL): Promise<Res
   if (path === "/backup" && method === "GET") return redirect("/settings");
   if (path === "/backup/run" && method === "POST") return backupRun(env);
   if (path === "/backup/settings" && method === "POST") return backupSettings(env, form!);
-  if (path === "/conversations" && method === "GET") return conversationsPage(env, req);
+  if (path === "/conversations" && method === "GET") return redirect("/");
   if (path === "/settings" && method === "GET") return accountPage(env, req);
   if (path === "/account" && method === "GET") return redirect("/settings");
   if (path === "/account/password" && method === "POST") return accountSave(env, form!);
