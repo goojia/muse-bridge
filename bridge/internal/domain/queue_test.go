@@ -20,7 +20,7 @@ func newTestQueue(t *testing.T) (*Queue, *store.Store) {
 
 	mustExec(t, st, `INSERT INTO bridges (slug,name,bot_token_enc,webhook_secret,created_at,updated_at)
 	                 VALUES ('s1','n1','x','w',0,0)`)
-	return NewQueue(st, 180, 5), st
+	return NewQueue(st, 180), st
 }
 
 func mustExec(t *testing.T, st *store.Store, q string, args ...any) {
@@ -81,66 +81,44 @@ func TestClaimAndDoubleClaim(t *testing.T) {
 	}
 }
 
-// v1 的死锁：过期租约只在 /poll 里回收，而 /poll 只在 pending>0 时才被调用。
-// 这里验证 Reap 能把卡住的任务放回队列，并且计入 attempts。
-func TestReapReleasesExpiredLease(t *testing.T) {
+// 不保存聊天记录：认领即清除内容，租约过期任务直接删除、不重投。
+func TestReapDeletesExpiredLease(t *testing.T) {
 	q, st := newTestQueue(t)
 	ctx := context.Background()
 	jobID := seedMessage(t, st, 1, 100, "hi")
 
-	if _, _, err := q.Claim(ctx, 1, 5, 180, 1000); err != nil {
-		t.Fatalf("认领失败: %v", err)
+	got, _, err := q.Claim(ctx, 1, 5, 180, 1000)
+	if err != nil || len(got) != 1 || got[0].Text != "hi" {
+		t.Fatalf("认领应拿到正文，got=%+v err=%v", got, err)
 	}
-
-	// 未过期：不该被回收
+	// 认领后库里正文已清除
+	var text string
+	if err := st.DB().QueryRow(`SELECT text FROM messages`).Scan(&text); err != nil {
+		t.Fatal(err)
+	}
+	if text != "" {
+		t.Fatalf("认领后正文应清除，实际 %q", text)
+	}
 	if n, err := q.Reap(ctx, 1050); err != nil || n != 0 {
 		t.Fatalf("未过期不应回收，n=%d err=%v", n, err)
 	}
-	// 过了 180 秒租约
 	n, err := q.Reap(ctx, 1200)
 	if err != nil || n != 1 {
-		t.Fatalf("过期应回收 1 条，n=%d err=%v", n, err)
+		t.Fatalf("过期应清除 1 条，n=%d err=%v", n, err)
 	}
-
-	var status string
-	var attempts int
-	if err := st.DB().QueryRow(`SELECT status, attempts FROM jobs WHERE id=?`, jobID).
-		Scan(&status, &attempts); err != nil {
+	var cnt int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM jobs WHERE id=?`, jobID).Scan(&cnt); err != nil {
 		t.Fatal(err)
 	}
-	if status != "pending" || attempts != 1 {
-		t.Fatalf("回收后应为 pending/attempts=1，得到 %s/%d", status, attempts)
+	if cnt != 0 {
+		t.Fatal("过期任务应删除")
 	}
-
-	// 回收后能被重新认领
-	got, _, err := q.Claim(ctx, 1, 5, 180, 1300)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("回收后应可再认领，n=%d err=%v", len(got), err)
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("过期消息应删除，cnt=%d err=%v", cnt, err)
 	}
-}
-
-func TestReapEventuallyMarksDead(t *testing.T) {
-	q, st := newTestQueue(t)
-	ctx := context.Background()
-	jobID := seedMessage(t, st, 1, 100, "hi")
-
-	now := int64(1000)
-	for i := 0; i < 5; i++ {
-		if _, _, err := q.Claim(ctx, 1, 5, 30, now); err != nil {
-			t.Fatalf("第 %d 次认领失败: %v", i, err)
-		}
-		now += 100
-		if _, err := q.Reap(ctx, now); err != nil {
-			t.Fatalf("第 %d 次回收失败: %v", i, err)
-		}
-	}
-
-	var status string
-	if err := st.DB().QueryRow(`SELECT status FROM jobs WHERE id=?`, jobID).Scan(&status); err != nil {
-		t.Fatal(err)
-	}
-	if status != "dead" {
-		t.Fatalf("反复过期的任务应进死信，得到 %s", status)
+	again, _, err := q.Claim(ctx, 1, 5, 180, 1300)
+	if err != nil || len(again) != 0 {
+		t.Fatalf("清除后不应再认领到，n=%d err=%v", len(again), err)
 	}
 }
 
@@ -162,42 +140,8 @@ func TestAckRejectsWrongLease(t *testing.T) {
 	}
 }
 
-func TestFailBackoffSequence(t *testing.T) {
-	q, st := newTestQueue(t)
-	ctx := context.Background()
-	jobID := seedMessage(t, st, 1, 100, "hi")
-
-	want := []int64{10, 20, 40, 80}
-	now := int64(1000)
-	for i, w := range want {
-		got, lease, err := q.Claim(ctx, 1, 5, 180, now)
-		if err != nil || len(got) != 1 {
-			t.Fatalf("第 %d 次认领失败: got=%d err=%v", i+1, len(got), err)
-		}
-		res, err := q.Fail(ctx, jobID, lease, "boom", now)
-		if err != nil {
-			t.Fatalf("第 %d 次失败记账出错: %v", i+1, err)
-		}
-		if res.Status != "pending" || res.RetryAfter != w {
-			t.Fatalf("第 %d 次退避应为 %ds，得到 %+v", i+1, w, res)
-		}
-		now += w
-	}
-
-	got, lease, err := q.Claim(ctx, 1, 5, 180, now)
-	if err != nil || len(got) != 1 {
-		t.Fatalf("第 5 次认领失败: got=%d err=%v", len(got), err)
-	}
-	res, err := q.Fail(ctx, jobID, lease, "boom", now)
-	if err != nil {
-		t.Fatalf("第 5 次失败记账出错: %v", err)
-	}
-	if res.Status != "dead" {
-		t.Fatalf("第 5 次失败应进死信，得到 %+v", res)
-	}
-}
-
-func TestPendingCountRespectsBackoff(t *testing.T) {
+// fail 即丢弃：内容已清除，无法重试，任务与消息一并删除。
+func TestFailDiscards(t *testing.T) {
 	q, st := newTestQueue(t)
 	ctx := context.Background()
 	jobID := seedMessage(t, st, 1, 100, "hi")
@@ -206,15 +150,22 @@ func TestPendingCountRespectsBackoff(t *testing.T) {
 		t.Fatalf("初始应有 1 条待办，得到 %d", n)
 	}
 	_, lease, _ := q.Claim(ctx, 1, 5, 180, 1000)
-	if _, err := q.Fail(ctx, jobID, lease, "boom", 1000); err != nil {
+	res, err := q.Fail(ctx, jobID, lease, "boom", 1000)
+	if err != nil {
 		t.Fatal(err)
 	}
-	// 退避 10 秒内不可认领
-	if n, _ := q.PendingCount(ctx, 1, 1005); n != 0 {
-		t.Fatalf("退避期内不应计入待办，得到 %d", n)
+	if res.Status != "dead" {
+		t.Fatalf("fail 应丢弃，得到 %+v", res)
 	}
-	if n, _ := q.PendingCount(ctx, 1, 1011); n != 1 {
-		t.Fatalf("退避结束后应重新计入，得到 %d", n)
+	var cnt int
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("fail 后任务应删除，cnt=%d err=%v", cnt, err)
+	}
+	if err := st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("fail 后消息应删除，cnt=%d err=%v", cnt, err)
+	}
+	if n, _ := q.PendingCount(ctx, 1, 2000); n != 0 {
+		t.Fatalf("fail 后不应再有待办，得到 %d", n)
 	}
 }
 

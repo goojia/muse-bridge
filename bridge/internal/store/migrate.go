@@ -55,8 +55,40 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.addColumn(ctx, "jobs", "mcp_reply_at", `INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
-	if err := s.addColumn(ctx, "jobs", "mcp_reply_media_id", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+	if err := s.addColumn(ctx, "jobs", "media_json", `TEXT`); err != nil {
 		return err
+	}
+	if err := s.addColumn(ctx, "jobs", "mcp_reply_media_json", `TEXT`); err != nil {
+		return err
+	}
+	return s.wipeHistoryOnce(ctx)
+}
+
+// wipeHistoryOnce 是 v3.0 的一次性迁移：桥不再保存聊天记录，
+// 存量消息、任务、会话、未用上传、归档状态全部清除。
+// 只跑一次（settings 标记），之后队列里的待处理消息正常保留到认领。
+func (s *Store) wipeHistoryOnce(ctx context.Context) error {
+	var v string
+	err := s.db.QueryRowContext(ctx,
+		`SELECT value FROM settings WHERE key='retention.no_history'`).Scan(&v)
+	if err == nil && v == "1" {
+		return nil
+	}
+	if err != nil && err != sql.ErrNoRows {
+		return err
+	}
+	for _, q := range []string{
+		`DELETE FROM jobs`,
+		`DELETE FROM messages`,
+		`DELETE FROM conversations`,
+		`DELETE FROM media_uploads`,
+		`DROP TABLE IF EXISTS archive_state`,
+		`INSERT INTO settings(key,value,updated_at) VALUES('retention.no_history','1',0)
+		   ON CONFLICT(key) DO UPDATE SET value='1'`,
+	} {
+		if _, err := s.db.ExecContext(ctx, q); err != nil {
+			return fmt.Errorf("清除存量聊天记录失败: %w", err)
+		}
 	}
 	return nil
 }

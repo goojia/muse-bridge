@@ -2,7 +2,6 @@ package domain
 
 import (
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"strconv"
@@ -55,14 +54,12 @@ type IngestResult struct {
 	IsReplyTo bool   `json:"is_reply_to_bot"`
 }
 
-// IngestUpdate 把一条 Telegram 更新写进聊天流水，并按需建任务。
+// IngestUpdate 把一条需要回复的 Telegram 更新放进队列。
 //
 // 发送者不在允许列表里的消息直接丢弃：既不写消息也不建 job。
-// 这类消息不属于这座桥的对话，写进去只会让记录页被陌生人刷满，
-// 还会让"收到但没回"看起来像桥坏了。
 //
-// 名单内的消息即使不需要回复也照常入库（needs_reply=0），
-// 这样后台能看到完整对话，也能直接回答"这条消息为什么没触发"。
+// 不保存聊天记录：只有需要回复的消息才进队列暂存，认领即清除内容，
+// 完成即删除。不需要回复的消息（群闲聊等）直接丢弃，不入库。
 func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Update, now int64) (IngestResult, error) {
 	m := up.Message
 	if m == nil {
@@ -86,22 +83,16 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 		s.noteBlocked(b, m, now)
 		return IngestResult{Reason: verdict.Reason}, nil
 	case verdict.Reason == "self_message" || strings.HasPrefix(verdict.Reason, "unsupported_chat_"):
-		// 机器人自己的消息出站时已经记过流水，频道消息不属于任何对话，都不入库。
+		// 机器人自己的消息、频道消息都不入库。
 		return IngestResult{Reason: verdict.Reason}, nil
 	case !verdict.ShouldReply:
-		// 群里没 @ 机器人的闲聊：只有名单内的人才留记录（完整对话），
-		// 陌生人的直接丢弃，否则关掉 privacy mode 的群会把记录页刷满，
-		// 还会把陌生人的聊天内容长期存下来。
-		if m.From == nil || !containsID(allowed, m.From.ID) {
-			return IngestResult{Reason: verdict.Reason}, nil
-		}
+		// 不需要回复就不保存：桥只暂存待处理队列，不留聊天记录。
+		return IngestResult{Reason: verdict.Reason}, nil
 	}
 	text, kind, hint := m.Content()
 
-	title := m.Chat.Title
-	if title == "" {
-		title = m.From.DisplayName()
-	}
+	// 会话只留路由信息（chat_id/类型），不存标题等记录性内容。
+	title := ""
 
 	in := &store.Inbound{
 		BridgeID:       b.ID,
@@ -148,7 +139,7 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 // 它和 Telegram 消息共用同一条队列：Muse 照常 /poll 认领、/reply 回复，
 // 区别只在回复的去向——source=mcp 的任务回复不发 Telegram，
 // 而是写回任务本身，由 MCP 调用方等着取走（见 SendReply 的 MCP 分支）。
-// 会话用 chat_id=0 的固定「MCP」会话，后台记录页里能看到完整往来。
+// 会话用 chat_id=0 的固定「MCP」会话，只作路由，不留记录。
 func (s *Service) IngestMCP(ctx context.Context, b *store.Bridge, text string, now int64) (jobID, messageID int64, err error) {
 	return s.IngestMCPMedia(ctx, b, text, nil, now)
 }
@@ -306,24 +297,16 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 		return res, nil
 	}
 
-	var partsJSON []map[string]any
 	for i, body := range parts {
-		msgID := job.ReplyTgID
 		if i > 0 {
 			id, err := send(body, 0)
 			if err != nil {
 				return nil, err
 			}
-			msgID = id
 			res.SentIDs = append(res.SentIDs, id)
 		}
-		partsJSON = append(partsJSON, map[string]any{"index": i, "message_id": msgID, "text": body})
 	}
-	blob, _ := json.Marshal(partsJSON)
-	if _, err := s.Store.InsertOutbound(ctx, b.ID, job.ConversationID, job.ReplyTgID,
-		job.TgMessageID, text, "text", string(blob), "", s.Now()); err != nil {
-		return nil, err
-	}
+	// 出站不记录：桥不保存聊天记录。
 
 	if autoAck {
 		if err := s.Queue.Ack(ctx, job.JobID, leaseID, s.Now()); err != nil {
@@ -336,7 +319,7 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 // replyMCP 处理 MCP 来源任务的回复：不碰 Telegram。
 //
 // draft 只更新任务上的中间稿，MCP 调用方能看到进度但不会提前返回；
-// final 把回复写回任务并定稿、记录出站流水，然后强制 ack——
+// final 把回复写回任务并定稿，然后强制 ack——
 // 对 MCP 调用方来说「回复已交付」就是任务完成，再等 Muse 单独 ack
 // 只会让同步等待的调用方多等一轮。parse_mode 在这里没有意义，原文交付。
 func (s *Service) replyMCP(ctx context.Context, b *store.Bridge, job *store.JobContext,
@@ -347,9 +330,6 @@ func (s *Service) replyMCP(ctx context.Context, b *store.Bridge, job *store.JobC
 			return nil, err
 		}
 		return &ReplyResult{Source: "mcp", Parts: 1, Draft: true}, nil
-	}
-	if _, err := s.Store.InsertOutboundMCP(ctx, b.ID, job.ConversationID, text, now); err != nil {
-		return nil, err
 	}
 	if err := s.Store.SetMcpReply(ctx, job.JobID, text, true, now); err != nil {
 		return nil, err

@@ -166,17 +166,13 @@ func TestSendPhotoReply(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"pending":0`) {
 		t.Fatalf("发图后任务应完成: %s", w.Body)
 	}
-	// 出站记录带媒体，后台能下载（file_id 已存）。
-	convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10)
-	msgs, _ := f.st.ListMessages(t.Context(), convs[0].ID, 0, 10)
-	found := false
-	for _, m := range msgs {
-		if m.Direction == "out" && m.ContentKind == "photo" && strings.Contains(m.MediaJSON, "sent-photo") {
-			found = true
-		}
+	// 不保存聊天记录：ack 后任务与消息全部清除。
+	var cnt int
+	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("ack 后消息应清除，cnt=%d err=%v", cnt, err)
 	}
-	if !found {
-		t.Fatalf("出站媒体记录缺失: %+v", msgs)
+	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("ack 后任务应清除，cnt=%d err=%v", cnt, err)
 	}
 }
 

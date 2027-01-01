@@ -39,8 +39,6 @@ type Config struct {
 	DefaultMode string
 	// LeaseSeconds 是认领默认租约。
 	LeaseSeconds int
-	// MaxAttempts 超过后进死信。
-	MaxAttempts int
 	// TGProxy 是访问 api.telegram.org 的 HTTP 代理，可留空。
 	TGProxy string
 	// Typing 控制认领后是否在 Telegram 显示"输入中"。默认开。
@@ -52,10 +50,6 @@ type Config struct {
 	// UpgradeDisabled 为 true 时彻底关掉在线升级（连页面都不给入口）。
 	// 用于"二进制由我自己统一发，不想让任何人从后台换掉它"的部署。
 	UpgradeDisabled bool
-	// BackupDisabled 为 true 时彻底关掉归档与在线备份。
-	BackupDisabled bool
-	// ArchiveDir 是每日归档文件的存放目录。默认放在 DataDir 下的 archive/。
-	ArchiveDir string
 }
 
 // DBPath 返回 SQLite 文件路径。
@@ -92,14 +86,11 @@ func Load() (*Config, error) {
 		AdminReset:      os.Getenv("BRIDGE_ADMIN_RESET") == "1",
 		DefaultMode:     env("BRIDGE_MODE", "webhook"),
 		LeaseSeconds:    180,
-		MaxAttempts:     5,
 		TGProxy:         env("BRIDGE_TG_PROXY", ""),
 		Typing:          env("BRIDGE_TYPING", "1") != "0",
 		UpgradeRepo:     env("BRIDGE_UPGRADE_REPO", "goojia/muse-bridge"),
 		UpgradeAPI:      env("BRIDGE_UPGRADE_API", "https://api.github.com"),
 		UpgradeDisabled: env("BRIDGE_UPGRADE_DISABLED", "") == "1",
-		BackupDisabled:  env("BRIDGE_BACKUP_DISABLED", "") == "1",
-		ArchiveDir:      env("BRIDGE_ARCHIVE_DIR", filepath.Join(dataDir, "archive")),
 	}
 
 	secretRaw := os.Getenv("BRIDGE_SECRET")

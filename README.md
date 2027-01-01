@@ -1,14 +1,14 @@
 # Muse Bridge
 
 Muse ↔ Telegram 的多租户通信中枢。一座桥 = 一个 Telegram 机器人 + 一个 Muse 接入点，
-消息双向落库，管理后台可以查记录、导出、看队列、重放死信。
+桥不保存聊天记录：消息和文件被认领后即清除，也没有导出与备份功能。管理后台只看桥状态与队列计数。
 
 自建、单进程、单文件二进制 + 一个 SQLite。常驻内存约 50MB，磁盘约 20MB。
 
 ```text
 Telegram ──webhook（带 secret）──► ┌─────────────────────────┐
                                    │  Muse Bridge            │
-Muse ──poll/reply（Bearer 令牌）──►│  SQLite：双向聊天流水    │
+Muse ──poll/reply（Bearer 令牌）──►│  SQLite：租约队列（不留记录）    │
                                    │  + 租约队列 + 后台       │
 浏览器 ──域名首页（登录后）───► └─────────────────────────┘
                                         │
@@ -18,16 +18,16 @@ Muse ──poll/reply（Bearer 令牌）──►│  SQLite：双向聊天流�
 机制很简单，全在一个进程里：
 
 - **收消息**：Telegram webhook → 桥入库 → hook 每 5 秒查 `/pending-count` 唤醒 Muse（另有每 5 分钟的定时任务同内容兜底）→ Muse `/poll` 带租约认领。
-- **发消息**：Muse 不直连 Telegram，而是调桥的 `/reply`。这样机器人 token 只在桥里，Muse 永远看不到，同时出站消息也进了记录。
-- **多租户**：每座桥有独立的机器人、独立令牌、独立记录，互不可见。
+- **发消息**：Muse 不直连 Telegram，而是调桥的 `/reply`。这样机器人 token 只在桥里，Muse 永远看不到。
+- **多租户**：每座桥有独立的机器人、独立令牌、独立队列，互不可见。
 
 ## 为什么发消息要过一次桥
 
-如果让 Muse 直连 `api.telegram.org`，可以省一次转发。代价是出站消息没有记录，
-而且 bot token 必须放在 Muse 侧。现在为了让「完整聊天记录」成立，出站必须经过桥。
+如果让 Muse 直连 `api.telegram.org`，可以省一次转发。代价是 bot token 必须放在 Muse 侧。
+出站经过桥，token 只留在桥里。
 
 桥把原来压在 prompt 里的活接了过来：认领即显示「输入中」、4096 字符分段、429 退避、
-Markdown 解析失败回退纯文本、写入库、自动 ack。Muse 只需要产出一段文本。
+Markdown 解析失败回退纯文本、自动 ack。Muse 只需要产出一段文本。
 
 ## 快速开始
 
@@ -180,9 +180,9 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | GET | `/pending-count?bridge=<slug>` | 待处理数。**可匿名**，hook 用；`bridge` 或令牌必须给一个，两者都没有返回 400 |
 | GET | `/poll?limit=5&lease_seconds=180` | 认领，返回 `messages[]` + `lease_id` |
 | POST | `/ack` | `{ids:[], lease_id}` |
-| POST | `/fail` | `{id, lease_id, error}`，指数退避，超限进死信 |
+| POST | `/fail` | `{id, lease_id, error}`，放弃并清除（内容认领时已清除，不重投） |
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
-| GET | `/stats` | 状态分布 + 最近死信 |
+| GET | `/stats` | 队列状态计数（不含消息内容） |
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode}`，默认自动 ack |
 | GET | `/media/{消息id}` | 下载消息所带媒体本体（图片/视频/文件），首次从 Telegram 拉取并缓存 |
 | POST | `/reply-media` | multipart 上传发送媒体：`file` + `id`/`lease_id`（回复）或 `chat_id`（主动发），可选 `caption`、`kind` |
@@ -219,7 +219,7 @@ Telegram 机器人下载上限 20MB，超过的 `downloadable` 为 false，只�
 
 **发送**：`POST /reply-media` 以 multipart 上传，桥按类型调
 `sendPhoto` / `sendVideo` / `sendDocument` / `sendAudio` / `sendVoice` / `sendAnimation`，
-出站流水和文本一样进记录，后台会话页能点开看。`kind` 可空自动判断，
+`kind` 可空自动判断，
 传 `document` 表示原样发文件不压缩。图片上限 10MB，其他文件 50MB（Telegram 的限制）。
 回复 MCP 来源的任务时同样用这个接口，文件不经 Telegram，图片/音频内联回给 MCP 调用方，
 视频和文件给下载路径。
@@ -240,7 +240,7 @@ Telegram 机器人下载上限 20MB，超过的 `downloadable` 为 false，只�
   upload_id 一次性、24 小时内有效，只属于上传它的那座桥；
 - `media.data`：base64，适合小文件或客户端只能内联时。
 
-**清理**：媒体文件跟随消息的保留策略，归档清理删消息时一并删本地媒体文件。
+**清理**：消息和文件一旦被认领就清除，桥不保留任何聊天记录与上传文件。
 
 ## MCP 入口
 
@@ -266,7 +266,6 @@ curl -X POST https://<域名>/mcp \
 
 - **共用队列**：MCP 消息和 Telegram 消息进同一个租约队列，hook 的
   `/pending-count` 照常能把 Muse 叫醒，Muse 侧不用改任何东西；
-  后台记录页里 MCP 往来单独成一个「MCP」会话，照样可查、可导出、可归档。
 - **回复只回调用方**：`source=mcp` 的任务回复写回任务本身，MCP 调用阻塞等着，
   回复一到立刻返回。draft 只更新中间稿，不会提前返回；final 定稿并自动 ack。
 - **断线不丢**：回复存在数据库里，调用方超时或断开后用 `get_reply` 还能取到；
@@ -276,11 +275,8 @@ curl -X POST https://<域名>/mcp \
 
 ## 管理后台
 
-- **总览**：今日消息、待处理、处理中、死信，以及所有桥的状态
-- **桥详情**：接入提示词与令牌（复制 / 轮转）、会话记录、设置（名字、用户 ID、收消息方式、暂停 / 删除）
-- **聊天记录**：按会话看双向消息，带任务状态
-- **导出**：按桥 / 会话 / 时间范围导出 CSV（带 BOM，Excel 直接开）或 JSON
-- **死信重放**：修好问题后一键放回队列
+- **总览**：待处理、处理中计数，以及所有桥的状态
+- **桥详情**：接入 Muse / MCP 的提示词与令牌（复制 / 轮转）、设置（名字、用户 ID、收消息方式、暂停 / 删除）
 - **账号**：改后台的用户名和密码。账号只由首次访问时创建，env 不参与；
   忘记密码就设 `BRIDGE_ADMIN_RESET=1` 并用 env 写上要重置成的账号密码，重启覆盖回去
 - **升级**：查 GitHub Releases、下载当前平台的二进制、校验 sha256、替换自身文件后原地重启；
@@ -353,44 +349,6 @@ git tag v1.3.1 && git push origin v1.3.1
 发版流程：`git tag v1.2.3 && git push origin v1.2.3`，等 Actions 跑完，
 各平台二进制和 `checksums.txt` 就挂在 Release 上了。
 
-## 归档与在线备份
-
-聊天记录可以按天切成独立文件，自动上传到对象存储或网盘，本地只保留最近若干天。
-
-```text
-每天 00:00 后第一轮（每小时检查一次）
-   │
-   ├─ 归档：把还没归档的日子写成 YYYY-MM-DD.jsonl.gz
-   ├─ 上传：把所有"已归档但未上传"的文件传上去
-   └─ 清理：只删"已上传成功"且早于保留期的本地记录
-```
-
-后台「备份」页可以手动执行一轮、单独补传某一天、设置 S3 或 WebDAV 目标、
-设置本地保留天数。
-
-几个刻意的取舍：
-
-- **一天一个文件**：`YYYY-MM-DD.jsonl.gz`，JSON Lines 加 gzip。流式读写，
-  不用整月进内存；`gzip -dc 2026-11-22.jsonl.gz | head` 就能看。
-  备份时也只需要传一天，不用每次重传整库。
-- **归档不删数据**。删不删本地是保留策略的事，两件事分开：
-  用户可能只想归档不想删，也可能想删但不想归档。
-- **上传成功才允许删**。这是这个功能的安全底线：
-  某天上传失败，那天的本地消息一律保留。否则一次网络抖动就是永久丢数据。
-  没开在线备份时也禁止开自动清理，同样是为了这条底线。
-- **按本地时区切天**。用户说的"今天"是他所在时区的今天，用 UTC 切会错位。
-- **凭据加密存储**，与机器人 token 同一把钥匙，任何接口都不回显。
-  表单里留空表示"不修改已保存的值"。
-
-S3 兼容存储（AWS S3 / MinIO / Cloudflare R2 / 阿里云 OSS / 腾讯云 COS）走
-自己实现的 SigV4 签名，WebDAV（Nextcloud / 坚果云 / 群晖）走标准 HTTP 方法。
-都不引第三方 SDK——AWS SDK 会给单文件二进制加十几 MB，而我们只需要
-PUT / DELETE / PROPFIND 三件事。
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `BRIDGE_ARCHIVE_DIR` | `<数据目录>/archive` | 归档文件存放目录 |
-| `BRIDGE_BACKUP_DISABLED` | 空 | 设为 `1` 关掉归档与在线备份 |
 
 ## 安全模型
 
@@ -410,10 +368,10 @@ PUT / DELETE / PROPFIND 三件事。
 
 ## 已知限制
 
-- **群聊记录是否完整取决于 Telegram 的 privacy mode**。bot 默认只收到 @ 它的消息；要完整记录得去 BotFather 执行 `/setprivacy` → Disable。
-- **记录从建桥开始**，历史消息 Telegram 不补发。
+- **群聊能收到什么取决于 Telegram 的 privacy mode**。bot 默认只收到 @ 它的消息；要收到更多得去 BotFather 执行 `/setprivacy` → Disable。
+- **不保存聊天记录**：消息和文件被认领后即清除，没有导出与备份，历史消息也不补发。
 - 媒体下载受 Telegram 机器人 20MB 上限约束，更大的文件只能看到元信息；发送图片 10MB、其他文件 50MB 上限。
-- 桥是回复路径上的单点。它挂了就发不出去——换来的是完整记录和 token 不外流。
+- 桥是回复路径上的单点。它挂了就发不出去——换来的是 token 不外流。
 
 ## 仓库结构
 
@@ -422,7 +380,7 @@ install.sh        一键安装脚本（预编译二进制 / 源码编译）
 bridge/           v2 服务端（Go）
   cmd/bridge/     入口
   internal/       config / store / domain / tg / server / poller / secret
-                  upgrade / version / archive（按天归档）/ backup（S3、WebDAV）
+                  upgrade / version
   scripts/        build.sh 交叉编译（ALL=1 出全部平台 + checksums.txt）
   dist/           构建产物（不进 git）
 .github/          发布流水线（打 tag 自动编译并上传 Release）

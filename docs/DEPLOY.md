@@ -133,7 +133,7 @@ https://bridge.example.com/
 | 路径 | 内容 |
 |---|---|
 | `/opt/muse-bridge/bridge` | 二进制（来自 GitHub Releases，不在服务器上编译） |
-| `/opt/muse-bridge/bridge-data/` | 数据库、证书、归档 |
+| `/opt/muse-bridge/bridge-data/` | 数据库、证书 |
 | `/opt/muse-bridge/muse-bridge.env` | 配置（含主密钥） |
 | `/opt/muse-bridge/log/` | 日志 |
 
@@ -180,7 +180,7 @@ chmod +x /data/bridge/bridge && rc-service muse-bridge restart
 ```
 
 数据库迁移是自动的：启动时执行 `CREATE TABLE IF NOT EXISTS` 和缺失列的补齐。
-升级前建议先备份（见下）。
+
 
 ### 回滚
 
@@ -192,69 +192,11 @@ chmod +x /data/bridge/bridge && rc-service muse-bridge restart
 mv /data/bridge/bridge.bak /data/bridge/bridge && rc-service muse-bridge restart
 ```
 
-## 归档与在线备份
+## 数据保留
 
-后台「备份」页可以做三件事：按天归档、上传到 S3/WebDAV、按保留天数清理本地。
-
-### 归档文件
-
-每天一个 `YYYY-MM-DD.jsonl.gz`，放在 `BRIDGE_ARCHIVE_DIR`（默认 `<数据目录>/archive`）。
-JSON Lines 加 gzip，可以直接看：
-
-```bash
-gzip -dc /data/bridge-data/archive/2026-11-22.jsonl.gz | head -3
-gzip -dc /data/bridge-data/archive/2026-11-22.jsonl.gz | jq -r '.text' | head
-```
-
-归档只是生成文件，**不会删数据库里的消息**。删不删本地由保留策略决定。
-
-### 配置备份目标
-
-S3 兼容存储填 Endpoint / Region / Bucket / Access Key / Secret Key；
-MinIO 这类自建服务通常还要勾 path-style。WebDAV 填目录地址和账号密码，
-目录必须先在网盘里建好（程序不会替你在别人网盘里建目录）。
-
-凭据用 `BRIDGE_SECRET` 加密后存库，界面不回显；表单里留空表示不修改。
-
-### 保留天数与自动清理
-
-勾上「自动清理本地聊天记录」并填天数，更早的消息会被删除。
-
-**只有当天已成功上传到远端才会删。** 上传失败的日子一律保留，
-这是硬性保护——否则一次网络抖动就是永久丢数据。
-也因此：没启用在线备份时，程序不允许开自动清理。
-
-清理只删 `messages` 和 `jobs`，不删 `conversations`：
-会话本身是轻量元信息，删了会让后台会话列表整段消失，
-用户会以为"聊天记录凭空没了"。
-
-想彻底关掉归档和备份：env 里加 `BRIDGE_BACKUP_DISABLED=1`。
-
-### 恢复
-
-归档文件是纯文本流，恢复不依赖程序：
-
-```bash
-gzip -dc 2026-11-22.jsonl.gz | jq -r '[.time, .direction, .bridge, .sender, .text] | @tsv'
-```
-
-需要重新入库时，按 `.time` 换回 unix 秒写进 `messages` 表即可
-（注意 `bridge_id` / `conversation_id` 要对应上）。
-
-## 数据库备份
-
-按天归档只覆盖聊天记录，**桥配置、令牌、账号不在归档里**。
-整机迁移或灾备仍需要备份数据库本身。
-
-数据库是单文件，WAL 模式下直接拷 `.db` 可能拿到不一致的快照，用 SQLite 的备份语法：
-
-```bash
-sqlite3 /data/bridge-data/bridge.db ".backup '/data/backup/bridge-$(date +%F).db'"
-```
-
-没有 `sqlite3` 命令时，停服务后拷 `bridge.db`、`bridge.db-wal`、`bridge.db-shm` 三个文件也可以。
-
-主密钥不在数据库里。**`/etc/muse-bridge.env` 必须单独备份**，否则换了机器所有机器人 token 都得重新填。
+桥不保存聊天记录，也没有导出与备份功能：消息和文件一旦被认领就清除。
+数据库里只剩桥配置、令牌、账号和未处理队列。主密钥在 env 文件里，
+丢了所有机器人 token 都得重新填，请自行妥善保管 env。
 
 ## 排障
 
@@ -284,26 +226,13 @@ curl "https://api.telegram.org/bot<token>/getWebhookInfo"
 3. Muse 报 401 → 令牌被轮转或写错，在桥详情点「轮转令牌」把新的发给 Muse；
 4. Muse 报 409 → 租约过期，说明它处理太慢，把 `--lease-seconds` 调大或加 `extend`。
 
-**死信堆积**
+**消息处理失败**
 
-后台「死信」里能看到 `last_error`。修好原因后点「重放」。如果是 Telegram 侧的永久错误
-（bot 被踢、chat 不存在），重放也不会成功，直接在库里把对应桥的记录清理掉更合适。
+桥不保存聊天记录，后台也没有死信列表与重放。处理失败看服务日志；
+`/stats` 只报队列计数。Telegram 侧的永久错误（bot 被踢、chat 不存在）
+先修好机器人与会话，再让对方重发。
 
 ## 磁盘
 
-1GB 的盘要留意。粗算：1 万条消息约 6MB，10 万条约 60MB。
-
-```bash
-du -sh /data/bridge-data /data/log
-```
-
-需要清理历史时（先备份）：
-
-```sql
--- 删除 90 天前的消息和对应任务
-DELETE FROM jobs WHERE message_id IN (SELECT id FROM messages WHERE created_at < strftime('%s','now') - 90*86400);
-DELETE FROM messages WHERE created_at < strftime('%s','now') - 90*86400;
-VACUUM;
-```
-
-`VACUUM` 期间会占用约等于库大小的临时空间，盘紧的时候分批删。
+桥不保存聊天记录与上传文件，消息被认领后即清除，数据目录基本只有
+桥配置、令牌、账号、未处理队列和证书，占用很小。日志按 logrotate 轮转即可。

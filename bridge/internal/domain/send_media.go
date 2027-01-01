@@ -108,12 +108,7 @@ func (s *Service) SendMediaReply(ctx context.Context, b *store.Bridge,
 		if strings.TrimSpace(caption) == "" {
 			caption = mediaHint(media, "")
 		}
-		msgID, err := s.Store.InsertOutboundMedia(ctx, b.ID, job.ConversationID, 0, 0,
-			caption, kind, media.Marshal(), "mcp", now)
-		if err != nil {
-			return nil, err
-		}
-		if err := s.Store.SetMcpReplyMedia(ctx, job.JobID, caption, msgID, now); err != nil {
+		if err := s.Store.SetMcpReplyMedia(ctx, job.JobID, caption, media.Marshal(), now); err != nil {
 			return nil, err
 		}
 		res := &ReplyResult{Source: "mcp", Parts: 1}
@@ -159,11 +154,7 @@ func (s *Service) sendMediaTelegram(ctx context.Context, b *store.Bridge,
 			return nil, err
 		}
 	}
-	media.FileID = sent.MediaFileID
-	if _, err := s.Store.InsertOutboundMedia(ctx, b.ID, convID, sent.MessageID, replyTo,
-		up.Caption, media.Kind, media.Marshal(), "telegram", now); err != nil {
-		return nil, err
-	}
+	_ = sent.MediaFileID // 出站不记录，不保存 file_id
 	return &ReplyResult{
 		Source: "telegram", TgMessageID: sent.MessageID, Parts: 1,
 		SentIDs: []int64{sent.MessageID},

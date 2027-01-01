@@ -2,12 +2,8 @@ package store
 
 // schema 是 v2 的初始表结构。
 //
-// 与 v1 的关键差别：
-//   - messages 是双向聊天流水（in / out），不再承担队列职责；
-//   - jobs 只引用 messages，独立管理认领与重试状态；
-//   - 不回复的消息也写 messages（needs_reply=0），只是不建 job，
-//     这样"消息到了但没触发"可以直接查表，不需要额外的 skipped 状态；
-//   - 桥令牌独立成表，一座桥可签发多枚，便于换机和轮换。
+// v3 起桥不保存聊天记录：messages 只暂存待认领的消息，认领即清除内容，
+// 完成即删除；不需要回复的消息不入库，出站不记录。
 const schema = `
 CREATE TABLE IF NOT EXISTS bridges (
   id              INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -106,8 +102,10 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- MCP 来源任务的回复文本（draft 阶段是中间稿，final 后 mcp_reply_at 置位）。
   mcp_reply     TEXT,
   mcp_reply_at  INTEGER NOT NULL DEFAULT 0,
-  -- MCP 回复带媒体时，指向那条出站消息（媒体文件信息在它的 media_json 里）。
-  mcp_reply_media_id INTEGER NOT NULL DEFAULT 0,
+  -- 认领后入站媒体引用转移到这里（消息内容已清除），ack 时删文件。
+  media_json    TEXT,
+  -- MCP 回复带媒体时，媒体元数据暂存这里，交付后随任务删除。
+  mcp_reply_media_json TEXT,
   last_error    TEXT,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL
@@ -130,20 +128,6 @@ CREATE TABLE IF NOT EXISTS sessions (
   created_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_sessions_exp ON sessions(expires_at);
-
--- 每日归档状态。一天一行，记录"归档了吗、上传了吗、本地删了吗"。
--- 文件系统里的文件不可信（可能被手动删、可能上传失败），
--- 所以状态以这张表为准，它决定了哪天可以安全删除本地数据。
-CREATE TABLE IF NOT EXISTS archive_state (
-  day          TEXT PRIMARY KEY,
-  records      INTEGER NOT NULL DEFAULT 0,
-  bytes        INTEGER NOT NULL DEFAULT 0,
-  archived_at  INTEGER NOT NULL DEFAULT 0,
-  uploaded_at  INTEGER NOT NULL DEFAULT 0,
-  upload_error TEXT    NOT NULL DEFAULT '',
-  purged_at    INTEGER NOT NULL DEFAULT 0
-);
-CREATE INDEX IF NOT EXISTS idx_archive_upload ON archive_state(uploaded_at, day);
 
 -- 键值配置表：升级设置这类"全实例只有一份"的状态放这里，
 -- 不必为一个开关加一列、也不必动 bridges 这种核心表。

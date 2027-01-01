@@ -11,12 +11,12 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"syscall"
 	"time"
 
 	"golang.org/x/crypto/acme/autocert"
 
-	"muse-bridge/internal/backup"
 	"muse-bridge/internal/config"
 	"muse-bridge/internal/domain"
 	"muse-bridge/internal/poller"
@@ -74,7 +74,8 @@ func main() {
 	if err != nil {
 		log.Fatalf("Telegram 客户端错误: %v", err)
 	}
-	queue := domain.NewQueue(st, cfg.LeaseSeconds, cfg.MaxAttempts)
+	cleanupLegacyData(st, cfg)
+	queue := domain.NewQueue(st, cfg.LeaseSeconds)
 	svc := domain.NewService(st, queue, box, factory, cfg.PublicURL)
 	svc.Typing.Enabled = cfg.Typing
 
@@ -94,16 +95,8 @@ func main() {
 		up.ConfirmStartup(context.Background())
 	}
 
-	// 归档与在线备份：每天把聊天记录切成独立文件，可上传到 S3/WebDAV，
-	// 并按保留天数清理本地。BRIDGE_BACKUP_DISABLED=1 时整块不启用。
-	var bk *backup.Service
-	if !cfg.BackupDisabled {
-		bk = backup.NewService(st, st, box, st.DB(), cfg.ArchiveDir, time.Local)
-	}
-
 	srv := server.New(cfg, svc, st)
 	srv.SetUpgrader(up)
-	srv.SetBackup(bk)
 
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -132,10 +125,6 @@ func main() {
 	if up != nil {
 		go up.Run(ctx)
 	}
-	if bk != nil {
-		go backup.RunDaily(ctx, bk)
-	}
-
 	adminSrv := &http.Server{
 		Addr:              cfg.Addr,
 		Handler:           srv.Admin(),
@@ -238,4 +227,33 @@ func bootstrapAdmin(ctx context.Context, st *store.Store, cfg *config.Config) er
 		log.Printf("还没有管理员账号，访问首页会引导创建（/setup）")
 	}
 	return nil
+}
+
+// cleanupLegacyData 启动时清除不该保留的数据：
+// v3.0 前的归档目录整删；媒体目录里没被任何待处理任务引用的文件是
+// 历史记录或孤儿，一并删掉。桥只暂存队列，不保存聊天记录与文件。
+func cleanupLegacyData(st *store.Store, cfg *config.Config) {
+	if err := os.RemoveAll(filepath.Join(cfg.DataDir, "archive")); err != nil {
+		log.Printf("清除旧归档目录失败: %v", err)
+	}
+	refs, err := st.ReferencedMediaPaths(context.Background())
+	if err != nil {
+		log.Printf("查询媒体引用失败，跳过孤儿清理: %v", err)
+		return
+	}
+	removed := 0
+	_ = filepath.Walk(cfg.MediaDir(), func(path string, info os.FileInfo, err error) error {
+		if err != nil || info.IsDir() {
+			return nil
+		}
+		if !refs[path] {
+			if os.Remove(path) == nil {
+				removed++
+			}
+		}
+		return nil
+	})
+	if removed > 0 {
+		log.Printf("清除无引用的历史媒体文件 %d 个", removed)
+	}
 }

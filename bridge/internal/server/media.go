@@ -24,7 +24,7 @@ import (
 //     download_path，GET /media/{消息id} 时桥才去 Telegram 下载并缓存到磁盘，
 //     之后直接发缓存。webhook 入库不被下载拖慢，没人看的媒体也不占盘。
 //   - 发送：POST /reply-media 以 multipart 上传文件，桥按类型调
-//     sendPhoto / sendVideo / sendDocument 等发出，并记录出站流水。
+//     sendPhoto / sendVideo / sendDocument 等发出，不留记录。
 //
 // 两条路都用桥令牌鉴权，媒体只能被所属桥的令牌取到。
 
@@ -32,11 +32,6 @@ import (
 func (s *Server) handleMediaDownload(w http.ResponseWriter, r *http.Request) {
 	b := bridgeFrom(r.Context())
 	s.serveMedia(w, r, b.ID)
-}
-
-// handleAdminMediaDownload 是后台记录页的媒体下载，会话鉴权在 withAdmin 里。
-func (s *Server) handleAdminMediaDownload(w http.ResponseWriter, r *http.Request) {
-	s.serveMedia(w, r, 0) // bridgeID=0 表示管理员，不限桥
 }
 
 func (s *Server) serveMedia(w http.ResponseWriter, r *http.Request, bridgeID int64) {
@@ -288,4 +283,46 @@ func randomToken(n int) string {
 		panic(err)
 	}
 	return hex.EncodeToString(buf)
+}
+
+// handleJobMediaDownload 是 GET /media-job/{job_id}：下载 MCP 回复的媒体
+// （视频/文件没内联时）。下载完成即删除任务与文件，不留记录。
+func (s *Server) handleJobMediaDownload(w http.ResponseWriter, r *http.Request) {
+	b := bridgeFrom(r.Context())
+	id, err := strconv.ParseInt(r.PathValue("id"), 10, 64)
+	if err != nil || id <= 0 {
+		writeErr(w, http.StatusBadRequest, "任务 id 不对")
+		return
+	}
+	job, err := s.st.GetJob(r.Context(), id)
+	if err != nil || job.BridgeID != b.ID || job.McpReplyMediaJSON == "" {
+		writeErr(w, http.StatusNotFound, "媒体不存在")
+		return
+	}
+	media := domain.ParseMedia(job.McpReplyMediaJSON)
+	if media == nil || media.LocalPath == "" {
+		writeErr(w, http.StatusNotFound, "媒体不存在")
+		return
+	}
+	f, err := os.Open(media.LocalPath)
+	if err != nil {
+		writeErr(w, http.StatusNotFound, "媒体文件已不在服务器上")
+		return
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	filename := domain.DefaultFileName(media, id)
+	w.Header().Set("Content-Disposition",
+		mime.FormatMediaType("attachment", map[string]string{"filename": filename}))
+	if media.MimeType != "" {
+		w.Header().Set("Content-Type", media.MimeType)
+	}
+	http.ServeContent(w, r, filename, st.ModTime(), f)
+	// 已交付：清除任务、消息与文件。
+	_ = f.Close()
+	_ = s.svc.Queue.DeleteJob(r.Context(), id)
 }

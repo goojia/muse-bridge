@@ -53,6 +53,7 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 
 	// 媒体：下载入站媒体本体（按需从 Telegram 拉取并缓存）、上传发送媒体。
 	mux.HandleFunc("GET /media/{id}", s.withBridge(s.handleMediaDownload))
+	mux.HandleFunc("GET /media-job/{id}", s.withBridge(s.handleJobMediaDownload))
 	mux.HandleFunc("POST /reply-media", s.withBridge(s.handleReplyMedia))
 	mux.HandleFunc("POST /upload", s.withBridge(s.handleUpload))
 
@@ -318,20 +319,9 @@ func (s *Server) handleStats(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	dead, err := s.st.ListDeadJobs(r.Context(), b.ID, 10)
-	if err != nil {
-		writeErr(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-	recent := make([]map[string]any, 0, len(dead))
-	for _, d := range dead {
-		recent = append(recent, map[string]any{
-			"id": d.JobID, "chat_id": d.ChatID, "text": truncate(d.Text, 200),
-			"attempts": d.Attempts, "error": d.LastError, "updated_at": d.UpdatedAt,
-		})
-	}
+	// 只报计数不报内容：桥不保存聊天记录，死信的原文也不该从这里漏出去。
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "counts": counts, "recent_dead": recent,
+		"ok": true, "counts": counts,
 	})
 }
 
@@ -429,11 +419,4 @@ func intParam(s string, def int) int64 {
 		return int64(def)
 	}
 	return int64(v)
-}
-
-func truncate(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	return s[:n] + "…"
 }

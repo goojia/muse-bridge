@@ -4,8 +4,6 @@ import (
 	"bytes"
 	"context"
 	"embed"
-	"encoding/csv"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"html/template"
@@ -48,7 +46,7 @@ func (s *Server) Admin() http.Handler {
 // registerAdmin 把后台页面注册到一个 mux 上，路径全在根下。
 //
 // 域名首页就是后台，不再有 /admin 前缀：用户只需要记住一个地址，
-// 手机上也不用敲路径。页面路径都带具体名字（/bridges、/export、/login），
+// 手机上也不用敲路径。页面路径都带具体名字（/bridges、/upgrade、/login），
 // 和 API 的 /poll、/reply、/tg/{slug} 不重叠，所以能安全地共用一个 mux。
 func (s *Server) registerAdmin(mux *http.ServeMux) {
 	// 首次部署：库里没有任何账号时，/login 会把人送到 /setup 建第一个管理员。
@@ -72,24 +70,12 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("POST /bridges/{id}/delete", s.withAdmin(s.handleDeleteBridge))
 	mux.HandleFunc("GET /bridges/{id}/delete", s.withAdmin(s.handleDeleteConfirm))
 
-	mux.HandleFunc("GET /conversations/{id}", s.withAdmin(s.handleConversation))
-	mux.HandleFunc("GET /admin-media/{id}", s.withAdmin(s.handleAdminMediaDownload))
-	mux.HandleFunc("GET /export", s.withAdmin(s.handleExportPage))
-	mux.HandleFunc("POST /jobs/{id}/replay", s.withAdmin(s.handleReplay))
-
 	// 升级：查 GitHub Releases、下载、校验、替换后 exec 重启；也可设定时升级。
 	mux.HandleFunc("GET /upgrade", s.withAdmin(s.handleUpgradePage))
 	mux.HandleFunc("POST /upgrade/check", s.withAdmin(s.handleUpgradeCheck))
 	mux.HandleFunc("POST /upgrade/apply", s.withAdmin(s.handleUpgradeApply))
 	mux.HandleFunc("POST /upgrade/config", s.withAdmin(s.handleUpgradeConfig))
 	mux.HandleFunc("POST /upgrade/rollback", s.withAdmin(s.handleUpgradeRollback))
-
-	// 备份：每日归档、上传到 S3/WebDAV、按保留天数清理本地记录。
-	mux.HandleFunc("GET /backup", s.withAdmin(s.handleBackupPage))
-	mux.HandleFunc("POST /backup/save", s.withAdmin(s.handleBackupSave))
-	mux.HandleFunc("POST /backup/test", s.withAdmin(s.handleBackupTest))
-	mux.HandleFunc("POST /backup/run", s.withAdmin(s.handleBackupRun))
-	mux.HandleFunc("POST /backup/upload/{day}", s.withAdmin(s.handleBackupUploadDay))
 
 	// 账号：改用户名和密码。只有登录后能进，改密码要求先验当前密码。
 	mux.HandleFunc("GET /account", s.withAdmin(s.handleAccountPage))
@@ -486,17 +472,14 @@ func validateAdminUsername(name string) error {
 
 type bridgeRow struct {
 	*store.Bridge
-	Pending       int
-	Conversations int
+	Pending int
 }
 
+// dashboardData 只报队列现状：桥不保存聊天记录，总览也没有记录可统计。
 type dashboardData struct {
-	Bridges       []bridgeRow
-	Pending       int
-	Processing    int
-	Dead          int
-	TodayMessages int
-	DeadJobs      []*store.DeadJob
+	Bridges    []bridgeRow
+	Pending    int
+	Processing int
 }
 
 func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
@@ -509,25 +492,13 @@ func (s *Server) handleDashboard(w http.ResponseWriter, r *http.Request) {
 	data := dashboardData{}
 	for _, b := range bridges {
 		pending, _ := s.svc.Queue.PendingCount(ctx, b.ID, s.svc.Now())
-		convs, _ := s.st.ListConversations(ctx, b.ID, 500)
-		data.Bridges = append(data.Bridges, bridgeRow{Bridge: b, Pending: pending, Conversations: len(convs)})
+		data.Bridges = append(data.Bridges, bridgeRow{Bridge: b, Pending: pending})
 		data.Pending += pending
 	}
 	counts, _ := s.st.StatusCounts(ctx, 0)
 	data.Processing = counts["processing"]
-	data.Dead = counts["dead"]
-	data.TodayMessages = s.todayMessages(ctx)
-	data.DeadJobs, _ = s.st.ListDeadJobs(ctx, 0, 20)
 
 	s.render(w, r, "dashboard.html", pageData{Title: "总览", Active: "dashboard", Admin: true, Data: data})
-}
-
-func (s *Server) todayMessages(ctx context.Context) int {
-	now := time.Now()
-	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
-	var n int
-	_ = s.st.DB().QueryRowContext(ctx, `SELECT COUNT(*) FROM messages WHERE created_at>=?`, start).Scan(&n)
-	return n
 }
 
 // ---------- 新建桥 ----------
@@ -635,11 +606,9 @@ func (s *Server) handleCreateBridge(w http.ResponseWriter, r *http.Request) {
 // ---------- 桥详情 ----------
 
 type bridgeDetailData struct {
-	Bridge        *store.Bridge
-	Tokens        []*store.Token
-	Conversations []*store.Conversation
-	DeadJobs      []*store.DeadJob
-	Blocked       *domain.BlockedNotice
+	Bridge  *store.Bridge
+	Tokens  []*store.Token
+	Blocked *domain.BlockedNotice
 
 	// 接入 Muse 的两段可复制文本。
 	//
@@ -667,8 +636,6 @@ func (s *Server) handleBridgeDetail(w http.ResponseWriter, r *http.Request) {
 func (s *Server) renderBridge(w http.ResponseWriter, r *http.Request, b *store.Bridge, justCreated bool) {
 	ctx := r.Context()
 	tokens, _ := s.st.ListTokens(ctx, b.ID)
-	convs, _ := s.st.ListConversations(ctx, b.ID, 100)
-	dead, _ := s.st.ListDeadJobs(ctx, b.ID, 20)
 
 	base := s.cfg.PublicURL
 	if base == "" {
@@ -704,7 +671,7 @@ func (s *Server) renderBridge(w http.ResponseWriter, r *http.Request, b *store.B
 	s.render(w, r, "bridge_detail.html", pageData{
 		Title: b.Name, Active: "dashboard", Admin: true,
 		Data: bridgeDetailData{
-			Bridge: b, Tokens: tokens, Conversations: convs, DeadJobs: dead,
+			Bridge: b, Tokens: tokens,
 			Blocked: blocked,
 			Prompt:  onboardPrompt(base, b.Slug), MCPPrompt: mcpPrompt(base, b.Slug),
 			MCPURL: base + "/mcp", Token: tokPlain,
@@ -740,11 +707,11 @@ func onboardPrompt(base, slug string) string {
 - GET {hook} → {"ok":true,"pending":N}，N 是这座桥的待处理消息数；
 - GET /poll?limit=5&lease_seconds=180 → 认领待处理消息，返回 {"ok":true,"lease_id":"...","messages":[...]}。每条消息有 id、lease_id、source，以及消息文本、发送者、chat_id 等字段；source 为 mcp 的消息来自 MCP 调用方，回复会直接回给它，处理方式不变；返回空数组表示当前没有可认领的消息，直接结束这一轮；lease_seconds 要够覆盖你的思考时间，默认 180 秒，范围 30–900；
 - POST /reply {"id":1,"lease_id":"...","text":"...","mode":"final"} → 发出回复。mode 只能是 draft 或 final，省略按 final 处理：draft 先占位、后续编辑同一条，适合边想边发；final 是定稿。桥会自动分段、退避重试并 ack，发完不用再调 ack；
-- 媒体：消息带图片/视频/文件时，poll 的每条消息多一个 media 字段（kind、file_name、mime_type、file_size、download_path）。带令牌 GET download_path 就能拿到文件本体，保存到本地再查看；downloadable 为 false 表示文件太大桥取不到（超过 20MB），只能根据配文和文件名回应；
+- 媒体：消息带图片/视频/文件时，poll 的每条消息多一个 media 字段（kind、file_name、mime_type、file_size、download_path）。带令牌 GET download_path 就能拿到文件本体，保存到本地再查看（ack 后桥上的文件即删除，要留就自己存）；downloadable 为 false 表示文件太大桥取不到（超过 20MB），只能根据配文和文件名回应；
 - POST /reply-media（multipart/form-data）→ 发送图片/视频/文件。字段：file（文件本体）、id、lease_id、caption（可选配文）、kind（可空自动判断；document 表示原样发文件不压缩）。发送即定稿并自动 ack。不回复、主动发到某个会话时，把 id/lease_id 换成 chat_id。图片上限 10MB，其他文件 50MB；
 - POST /ack {"ids":[1],"lease_id":"..."} → 不回复，直接完成；
-- POST /fail {"id":1,"lease_id":"...","error":"..."} → 没能完成，让桥稍后重投；超过上限进死信，后台可重放；
-- POST /extend {"id":1,"lease_id":"...","lease_seconds":180} → 续租，lease_seconds 同样 30–900。处理时间可能超过租约时先续租，否则过期会被重新投递，导致重复回复；
+- POST /fail {"id":1,"lease_id":"...","error":"..."} → 放弃这条。注意：桥不保存聊天记录，消息认领时内容就已从桥上清除，fail 或租约过期都不会重投，这条消息就此丢弃；能处理就尽量处理完；
+- POST /extend {"id":1,"lease_id":"...","lease_seconds":180} → 续租，lease_seconds 同样 30–900。处理时间可能超过租约时先续租，否则租约过期任务会被清除、回复发不出去；
 - GET /stats → 队列状态。
 
 Hook 与定时任务：
@@ -948,141 +915,6 @@ func (s *Server) handleDeleteBridge(w http.ResponseWriter, r *http.Request) {
 	http.Redirect(w, r, "/", http.StatusSeeOther)
 }
 
-// ---------- 会话与导出 ----------
-
-type conversationData struct {
-	Bridge       *store.Bridge
-	Conversation *store.Conversation
-	Messages     []*store.MessageRow
-	PrevID       int64
-	NextID       bool
-}
-
-func (s *Server) handleConversation(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	conv, err := s.st.GetConversation(r.Context(), id)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	b, err := s.st.GetBridgeByID(r.Context(), conv.BridgeID)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	before, _ := strconv.ParseInt(r.URL.Query().Get("before"), 10, 64)
-	rows, err := s.st.ListMessages(r.Context(), id, before, 80)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	// 查出来是新到旧，反转成时间顺序。
-	for i, j := 0, len(rows)-1; i < j; i, j = i+1, j-1 {
-		rows[i], rows[j] = rows[j], rows[i]
-	}
-	var prev int64
-	if len(rows) > 0 {
-		prev = rows[0].ID
-	}
-	s.render(w, r, "conversation.html", pageData{
-		Title: conv.Title, Active: "dashboard", Admin: true,
-		Data: conversationData{Bridge: b, Conversation: conv, Messages: rows, PrevID: prev, NextID: before > 0},
-	})
-}
-
-func (s *Server) handleExportPage(w http.ResponseWriter, r *http.Request) {
-	bridges, _ := s.st.ListBridges(r.Context())
-	if r.URL.Query().Get("format") != "" {
-		s.doExport(w, r)
-		return
-	}
-	s.render(w, r, "export.html", pageData{
-		Title: "导出", Active: "export", Admin: true,
-		Data: struct{ Bridges []*store.Bridge }{Bridges: bridges},
-	})
-}
-
-func (s *Server) doExport(w http.ResponseWriter, r *http.Request) {
-	q := r.URL.Query()
-	bridgeID, _ := strconv.ParseInt(q.Get("bridge_id"), 10, 64)
-	convID, _ := strconv.ParseInt(q.Get("conversation_id"), 10, 64)
-	from := parseTime(q.Get("from"), false)
-	to := parseTime(q.Get("to"), true)
-
-	items, err := s.st.ExportMessages(r.Context(), bridgeID, convID, from, to)
-	if err != nil {
-		http.Error(w, err.Error(), 500)
-		return
-	}
-	name := "muse-bridge-" + time.Now().Format("20060102-1504")
-
-	if q.Get("format") == "json" {
-		w.Header().Set("Content-Type", "application/json; charset=utf-8")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.json"`)
-		type row struct {
-			Time      string `json:"time"`
-			Direction string `json:"direction"`
-			Bridge    string `json:"bridge"`
-			ChatID    int64  `json:"chat_id"`
-			ChatType  string `json:"chat_type"`
-			ChatTitle string `json:"chat_title"`
-			Sender    string `json:"sender"`
-			Username  string `json:"username"`
-			Text      string `json:"text"`
-			Kind      string `json:"kind"`
-			TgMessage int64  `json:"tg_message_id"`
-		}
-		out := make([]row, 0, len(items))
-		for _, it := range items {
-			out = append(out, row{
-				Time:      time.Unix(it.CreatedAt, 0).Local().Format("2006-01-02 15:04:05"),
-				Direction: it.Direction, Bridge: it.BridgeName, ChatID: it.ChatID,
-				ChatType: it.ChatType, ChatTitle: it.ChatTitle, Sender: it.SenderName,
-				Username: it.SenderUsername, Text: it.Text, Kind: it.ContentKind,
-				TgMessage: it.TgMessageID,
-			})
-		}
-		enc := json.NewEncoder(w)
-		enc.SetEscapeHTML(false)
-		enc.SetIndent("", "  ")
-		_ = enc.Encode(out)
-		return
-	}
-
-	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
-	w.Header().Set("Content-Disposition", `attachment; filename="`+name+`.csv"`)
-	_, _ = w.Write([]byte{0xEF, 0xBB, 0xBF}) // BOM，Excel 打开不乱码
-	cw := csv.NewWriter(w)
-	defer cw.Flush()
-	_ = cw.Write([]string{"时间", "方向", "桥", "chat_id", "类型", "会话标题", "发送者", "用户名", "内容", "消息类型", "TG消息ID"})
-	for _, it := range items {
-		dir := "收到"
-		if it.Direction == "out" {
-			dir = "发出"
-		}
-		_ = cw.Write([]string{
-			time.Unix(it.CreatedAt, 0).Local().Format("2006-01-02 15:04:05"),
-			dir, it.BridgeName, strconv.FormatInt(it.ChatID, 10), it.ChatType,
-			it.ChatTitle, it.SenderName, it.SenderUsername, it.Text, it.ContentKind,
-			strconv.FormatInt(it.TgMessageID, 10),
-		})
-	}
-}
-
-func (s *Server) handleReplay(w http.ResponseWriter, r *http.Request) {
-	id, _ := strconv.ParseInt(r.PathValue("id"), 10, 64)
-	job, err := s.st.GetJob(r.Context(), id)
-	if err != nil {
-		http.NotFound(w, r)
-		return
-	}
-	if err := s.svc.Queue.Replay(r.Context(), id, s.svc.Now()); err != nil {
-		s.flashToBridge(w, r, job.BridgeID, "重放失败："+err.Error())
-		return
-	}
-	http.Redirect(w, r, "/bridges/"+strconv.FormatInt(job.BridgeID, 10), http.StatusSeeOther)
-}
-
 // ---------- 小工具 ----------
 
 // flashFrom 取出一次性提示。
@@ -1133,23 +965,6 @@ func (s *Server) flash(w http.ResponseWriter, r *http.Request, kind, msg string)
 
 func (s *Server) flashToBridge(w http.ResponseWriter, r *http.Request, _ int64, msg string) {
 	s.flash(w, r, "err", msg)
-}
-
-func parseTime(v string, endOfDay bool) int64 {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return 0
-	}
-	layouts := []string{"2006-01-02 15:04:05", "2006-01-02 15:04", "2006-01-02"}
-	for _, l := range layouts {
-		if t, err := time.ParseInLocation(l, v, time.Local); err == nil {
-			if l == "2006-01-02" && endOfDay {
-				t = t.Add(24*time.Hour - time.Second)
-			}
-			return t.Unix()
-		}
-	}
-	return 0
 }
 
 // 保证 embed 的 FS 满足接口（也便于以后加静态资源）。

@@ -289,10 +289,14 @@ func (s *Server) mcpWaitReply(w http.ResponseWriter, r *http.Request, req *rpcRe
 			structured := map[string]any{
 				"job_id": jobID, "status": "done", "reply": job.McpReply,
 			}
-			if job.McpReplyMediaID > 0 {
-				if extra, pub := s.mcpReplyMediaContent(r, job.McpReplyMediaID); pub != nil {
+			keepForDownload := false
+			if job.McpReplyMediaJSON != "" {
+				if extra, pub := s.mcpReplyMediaContent(job); pub != nil {
 					structured["media"] = pub
 					content = append(content, extra...)
+					// 没内联的媒体（视频/文件）还要靠 download_path 取，
+					// 任务保留到下载完成或 1 小时过期，其余交付即清除。
+					keepForDownload = len(extra) == 0
 				}
 			}
 			writeRPC(w, req.ID, map[string]any{
@@ -300,6 +304,10 @@ func (s *Server) mcpWaitReply(w http.ResponseWriter, r *http.Request, req *rpcRe
 				"structuredContent": structured,
 				"isError":           false,
 			}, nil)
+			if !keepForDownload {
+				// 回复已交付：任务、消息、文件全部清除，不留记录。
+				_ = s.svc.Queue.DeleteJob(r.Context(), jobID)
+			}
 			return
 		}
 		if job.Status == "dead" {
@@ -436,17 +444,15 @@ func (s *Server) saveMediaBytes(b *store.Bridge, data []byte, mimeType, filename
 }
 
 // mcpReplyMediaContent 把回复媒体做成 MCP content：图片/音频内联 base64，
-// 视频和文件给下载路径（structuredContent.media.download_path，带桥令牌取）。
-func (s *Server) mcpReplyMediaContent(r *http.Request, messageID int64) ([]map[string]any, map[string]any) {
-	mm, err := s.st.GetMessageMedia(r.Context(), messageID)
-	if err != nil {
-		return nil, nil
-	}
-	media := domain.ParseMedia(mm.MediaJSON)
+// 视频和文件给下载路径（structuredContent.media.download_path，带桥令牌取，
+// 下载后任务与文件清除）。
+func (s *Server) mcpReplyMediaContent(job *store.JobContext) ([]map[string]any, map[string]any) {
+	media := domain.ParseMedia(job.McpReplyMediaJSON)
 	if media == nil {
 		return nil, nil
 	}
-	pub := media.Public(messageID)
+	pub := media.Public(job.JobID)
+	pub["download_path"] = "/media-job/" + fmt.Sprint(job.JobID)
 	if media.LocalPath == "" || media.FileSize > 10<<20 {
 		return nil, pub
 	}

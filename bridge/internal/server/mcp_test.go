@@ -161,10 +161,13 @@ func TestMCPSendMessageSyncReply(t *testing.T) {
 	if n := f.tg.count("sendChatAction"); n != 0 {
 		t.Fatalf("MCP 消息不该触发 typing，sendChatAction 被调用 %d 次", n)
 	}
-	// 往来都进了记录：MCP 会话里应有入站+出站两条。
-	convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10)
-	if len(convs) != 1 || convs[0].ChatType != "mcp" || convs[0].MessageCount != 2 {
-		t.Fatalf("MCP 会话记录不对: %+v", convs)
+	// 不保存聊天记录：回复交付后任务与消息全部清除。
+	var cnt int
+	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("交付后消息应清除，cnt=%d err=%v", cnt, err)
+	}
+	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM jobs`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("交付后任务应清除，cnt=%d err=%v", cnt, err)
 	}
 }
 
@@ -267,17 +270,18 @@ func TestGroupChatterStorageRules(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"reason":"group_no_trigger"`) {
 		t.Fatalf("陌生人闲聊应 group_no_trigger，实际 %s", w.Body)
 	}
-	if convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10); len(convs) != 0 {
-		t.Fatalf("陌生人闲聊不该入库，实际 %d 个会话", len(convs))
+	if _, err := f.st.ConversationByChat(t.Context(), f.bridge.ID, -100123); err == nil {
+		t.Fatal("陌生人闲聊不该入库")
 	}
 
 	w = f.do(t, "POST", "/tg/demo", groupMsg(3002, 999, "主人"), hook)
 	if !strings.Contains(w.Body.String(), `"queued":false`) {
 		t.Fatalf("名单内闲聊不该排队，实际 %s", w.Body)
 	}
-	convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10)
-	if len(convs) != 1 || convs[0].MessageCount != 1 {
-		t.Fatalf("名单内闲聊应留记录，实际 %+v", convs)
+	// 名单内闲聊也不留记录：不保存聊天记录。
+	var cnt int
+	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("闲聊不该入库，cnt=%d err=%v", cnt, err)
 	}
 }
 
