@@ -742,11 +742,12 @@ func onboardPrompt(base, slug string) string {
 - POST /extend {"id":1,"lease_id":"...","lease_seconds":180} → 续租，lease_seconds 同样 30–900。处理时间可能超过租约时先续租，否则过期会被重新投递，导致重复回复；
 - GET /stats → 队列状态。
 
-Hook：
+Hook 与定时任务：
 - 建一个名为 muse-bridge-pending 的 hook，每 5 秒请求一次 GET {hook}。
 - pending 为 0 就安静退出，不要产生任何输出；大于 0 就唤醒你，走一遍 poll → reply；
 - 同一批待处理不要反复唤醒自己：上一次唤醒后 90 秒内、且数量没有增加，继续等下一轮；
-- 唤醒只是提示「有活」，具体有哪些消息仍然要靠 poll 认领，不要拿 pending 的数字当消息内容。`)
+- 唤醒只是提示「有活」，具体有哪些消息仍然要靠 poll 认领，不要拿 pending 的数字当消息内容。
+- 再建一个每 5 分钟运行一次的定时任务，内容和上面的 hook 完全一样：请求 GET {hook}，pending 为 0 就安静退出、大于 0 就走一遍 poll → reply，同样遵守 90 秒内不重复唤醒。它是 hook 的兜底：hook 漏掉或你没被唤醒时，定时任务最多迟 5 分钟把消息捞回来。`)
 }
 
 func (s *Server) handleBridgeSettings(w http.ResponseWriter, r *http.Request) {

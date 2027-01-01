@@ -1069,8 +1069,9 @@ func TestOnboardPromptHasURLAndNoToken(t *testing.T) {
 	for _, want := range []string{
 		"https://bridge.test", "api_hosts", "bearer_header",
 		"/pending-count?bridge=demo", "/poll?limit=5", "/reply", "/stats", "muse-bridge.py",
-		// 唤醒靠 hook：每 5 秒查一次公开端点，名字要和仓库里的样例一致。
-		"muse-bridge-pending", "每 5 秒",
+		// 唤醒靠 hook：每 5 秒查一次公开端点，名字要和仓库里的样例一致；
+		// 另有每 5 分钟的定时任务兜底，内容与 hook 相同。
+		"muse-bridge-pending", "每 5 秒", "每 5 分钟",
 		// reply 的形状要和真实接口一致：id 就叫 id，mode 只有 draft / final。
 		// 引号在 textarea 里是 HTML 实体，复制出去浏览器会还原。
 		`&#34;id&#34;:1,&#34;lease_id&#34;`, `&#34;mode&#34;:&#34;final&#34;`, "draft",

@@ -17,7 +17,7 @@ Muse ──poll/reply（Bearer 令牌）──►│  SQLite：双向聊天流�
 
 机制很简单，全在一个进程里：
 
-- **收消息**：Telegram webhook → 桥入库 → hook 每 5 秒查 `/pending-count` 唤醒 Muse → Muse `/poll` 带租约认领。
+- **收消息**：Telegram webhook → 桥入库 → hook 每 5 秒查 `/pending-count` 唤醒 Muse（另有每 5 分钟的定时任务同内容兜底）→ Muse `/poll` 带租约认领。
 - **发消息**：Muse 不直连 Telegram，而是调桥的 `/reply`。这样机器人 token 只在桥里，Muse 永远看不到，同时出站消息也进了记录。
 - **多租户**：每座桥有独立的机器人、独立令牌、独立记录，互不可见。
 
