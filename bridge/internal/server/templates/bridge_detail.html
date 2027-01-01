@@ -1,0 +1,147 @@
+{{template "head" .}}
+{{with .Data.Bridge}}
+<h1>{{.Name}}</h1>
+<p class="sub">
+  <span class="mono">{{.Slug}}</span>
+  {{if eq .Status "active"}}<span class="pill ok">运行中</span>{{else}}<span class="pill mute">已暂停</span>{{end}}
+  {{if .BotUsername}}<span class="pill mute">@{{.BotUsername}}</span>{{end}}
+</p>
+{{end}}
+
+{{if not .Data.Bridge.AllowedUserIDs}}
+<div class="card" style="border-color:#bfd3ff;background:var(--accent-weak)">
+  <h2>等待绑定</h2>
+  <p class="sub" style="margin:0">
+    用你的账号给机器人发一条消息，这个账号就会被自动设为唯一允许的人。
+    在那之前，谁发的消息都不会被接收。
+  </p>
+</div>
+{{end}}
+
+{{with .Data.Blocked}}
+<div class="card" style="border-color:#f0d48a;background:#fffcf2">
+  <h2>刚拦下一条消息</h2>
+  <p class="sub" style="margin:0 0 6px">
+    {{ts .At}} 收到{{if .Name}}{{.Name}}{{else}}未知用户{{end}}{{if .Username}}（@{{.Username}}）{{end}}的消息，
+    因为{{if .UserID}}用户 ID <code>{{.UserID}}</code> {{end}}不在允许列表里，已丢弃、没有入库。
+  </p>
+  <p class="sub" style="margin:0">
+    {{if $.Data.Bridge.AllowedUserIDs}}当前只允许 <code>{{$.Data.Bridge.AllowedUserIDs}}</code>。如果这是你，把 ID 加进下面的列表。{{else}}发送者可能是机器人或匿名身份，无法自动绑定，可在下面手动填。{{end}}
+  </p>
+</div>
+{{end}}
+
+<div class="card" style="border-color:#bfd3ff">
+  <h2>{{if .Data.JustCreated}}桥已创建，接下来交给 Muse{{else}}接入 Muse{{end}}</h2>
+  <p class="sub" style="margin:0 0 4px">
+    下面两段分开复制。第一段是接入说明，含这座桥的地址，可以直接转发；
+    令牌单独一段，不放进提示词里——提示词经常被转手，令牌不该跟着走。
+  </p>
+
+  <div class="copyhead first">
+    <p class="lbl">① 接入提示词（发给 Muse）</p>
+    <button type="button" class="btn copybtn" data-copy="prompt">复制提示词</button>
+  </div>
+  <details class="fold">
+    <summary>提示词全文<span class="fold-act"></span></summary>
+    <textarea class="copybox" id="prompt" readonly spellcheck="false">{{.Data.Prompt}}</textarea>
+  </details>
+
+  <div class="copyhead">
+    <p class="lbl">② 桥令牌
+      {{if .Data.TokenLegacy}}<span class="pill mute">旧令牌无法显示</span>{{end}}
+    </p>
+    <div class="row" style="gap:8px">
+      {{if .Data.Token}}<button type="button" class="btn copybtn" data-copy="token">复制令牌</button>{{end}}
+      <form method="post" action="/bridges/{{.Data.Bridge.ID}}/tokens/rotate" style="margin:0">
+        <button class="btn copybtn">轮转令牌</button>
+      </form>
+    </div>
+  </div>
+
+  {{if .Data.Token}}
+  <div class="token" id="token">{{.Data.Token}}</div>
+  <p class="sub" style="margin:8px 0 0">
+    令牌在这页随时能再复制一次。怀疑泄露就点「轮转令牌」：新令牌立刻生效，
+    旧的全部作废，Muse 那边换上新的就能继续收。
+  </p>
+  {{else if .Data.TokenLegacy}}
+  <div class="token" style="color:var(--muted)">这枚令牌签发得比「随时可复制」早，当时只存了摘要，明文已经找不回来。点「轮转令牌」换一枚新的。</div>
+  {{else}}
+  <div class="empty" style="padding:8px 0">还没有令牌，Muse 现在无法接入。点「轮转令牌」生成一枚。</div>
+  {{end}}
+</div>
+
+<div class="card">
+  <h2>会话</h2>
+  {{if .Data.Conversations}}
+  <ul class="list">
+    {{range .Data.Conversations}}
+    <li>
+      <div class="grow">
+        <a href="/conversations/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{.ChatID}}{{end}}</a>
+        <span class="pill mute">{{.ChatType}}</span>
+        {{if .PendingCount}}<span class="pill warn">待处理 {{.PendingCount}}</span>{{end}}
+      </div>
+      <span style="color:var(--muted);font-size:12px">{{.MessageCount}} 条 · {{ts .LastMessageAt}}</span>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}<div class="empty">还没有收到消息。把机器人拉进对话，发一条试试。</div>{{end}}
+</div>
+
+{{if .Data.DeadJobs}}
+<div class="card">
+  <h2>死信</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th>时间</th><th>内容</th><th>错误</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.DeadJobs}}
+      <tr>
+        <td class="mono">{{ts .UpdatedAt}}</td>
+        <td style="max-width:300px">{{truncate .Text 100}}</td>
+        <td style="max-width:200px;color:var(--err)">{{truncate .LastError 80}}</td>
+        <td><form method="post" action="/jobs/{{.JobID}}/replay" style="margin:0"><button class="btn">重放</button></form></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</div>
+{{end}}
+
+<div class="card">
+  <h2>设置</h2>
+  <form method="post" action="/bridges/{{.Data.Bridge.ID}}/settings">
+    <label>名字</label>
+    <input type="text" name="name" value="{{.Data.Bridge.Name}}" required>
+    <label>允许的 Telegram 用户 ID</label>
+    <input type="text" name="allowed_user_ids" value="{{.Data.Bridge.AllowedUserIDs}}" inputmode="numeric">
+    <p class="sub" style="margin:6px 0 0">
+      只有这些 ID 发来的消息才会被接收，其他人发的直接丢弃。
+      留空保存相当于重新认领：下一个给机器人发消息的人会被自动绑定。
+      多个 ID 用逗号隔开，可私聊 <a href="https://t.me/userinfobot" target="_blank" rel="noopener">@userinfobot</a> 查自己的。
+    </p>
+    <label>接收 Telegram 更新的方式</label>
+    <select name="mode">
+      <option value="webhook" {{if eq .Data.Bridge.Mode "webhook"}}selected{{end}}>webhook（Telegram 推送）</option>
+      <option value="poll" {{if eq .Data.Bridge.Mode "poll"}}selected{{end}}>长轮询（桥主动拉取）</option>
+    </select>
+    <p class="sub" style="margin:6px 0 0">只影响桥怎么从 Telegram 取消息，Muse 侧始终是 <code>/poll</code> 拉取。</p>
+    <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
+  </form>
+
+  <div class="row danger-zone">
+    <form method="post" action="/bridges/{{.Data.Bridge.ID}}/status" style="margin:0">
+      {{if eq .Data.Bridge.Status "active"}}
+      <button class="btn" name="status" value="paused">暂停</button>
+      {{else}}
+      <button class="btn primary" name="status" value="active">恢复运行</button>
+      {{end}}
+    </form>
+    <a class="btn danger" href="/bridges/{{.Data.Bridge.ID}}/delete">删除</a>
+    <span class="sub" style="margin:0">删除会连同该桥的全部会话、消息、令牌一起清掉，不可恢复。</span>
+  </div>
+</div>
+{{template "foot" .}}
