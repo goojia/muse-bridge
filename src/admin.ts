@@ -1217,14 +1217,13 @@ ${bridges.length ? `<ul class="list">${rows}</ul>` : `<div class="empty">还没�
 
 // ---------- 导出 ----------
 
-async function exportPage(env: Env, req: Request): Promise<Response> {
-  const { csrf, cookies } = ensureCSRF(req);
+async function exportCard(env: Env): Promise<string> {
   const { results: bridges } = await env.DB.prepare(
     "SELECT * FROM bridges ORDER BY id",
   ).all<BridgeRow>();
-  const body = `<h1>导出聊天记录</h1>
+  return `<form class="card" method="get" action="/export/download">
+<h2>导出</h2>
 <p class="sub">按桥、会话、时间导出 CSV / JSON。</p>
-<form class="card" method="get" action="/export/download">
 <label>桥</label>
 <select name="bridge_id">
 <option value="0">全部桥</option>
@@ -1241,7 +1240,6 @@ ${bridges.map((b) => `<option value="${b.id}">${esc(b.name)}（${esc(b.slug)}）
 <button class="btn" name="format" value="json">下载 JSON</button>
 </div>
 </form>`;
-  return page({ title: "导出", active: "settings", csrf, flash: readFlash(req), cookies }, body);
 }
 
 // parseExportTime 解析导出时间范围（上海时区）；纯日期的结束时间含当天。
@@ -1366,8 +1364,7 @@ interface ArchiveRow {
   purged_at: number;
 }
 
-async function backupPage(env: Env, req: Request): Promise<Response> {
-  const { csrf, cookies } = ensureCSRF(req);
+async function archiveCard(env: Env, csrf: string): Promise<string> {
   const { results } = await env.DB.prepare(
     "SELECT * FROM archive_state ORDER BY day DESC LIMIT 90",
   ).all<ArchiveRow>();
@@ -1385,13 +1382,12 @@ async function backupPage(env: Env, req: Request): Promise<Response> {
 </tr>`,
     )
     .join("");
-  const body = `<h1>存档</h1>
-<p class="sub">每天自动归档到 R2，超期记录从 D1 清理。</p>
-<div class="card">
+  return `<div class="card">
 <div class="row" style="justify-content:space-between;margin-bottom:12px">
-<h2 style="margin:0">归档状态</h2>
+<h2 style="margin:0">存档</h2>
 <form method="post" action="/backup/run" style="margin:0">${csrfField(csrf)}<button class="btn primary">立即归档</button></form>
 </div>
+<p class="sub">每天自动归档到 R2，超期记录从 D1 清理。</p>
 ${
   results.length
     ? `<div class="tw"><table>
@@ -1399,15 +1395,13 @@ ${
 <tbody>${rows}</tbody></table></div>`
     : `<div class="empty">还没有归档记录。</div>`
 }
-</div>
-<form class="card" method="post" action="/backup/settings">${csrfField(csrf)}
-<h2>归档设置</h2>
+<form method="post" action="/backup/settings" style="margin-top:16px">${csrfField(csrf)}
 <label>本地记录保留天数</label>
 <input type="text" name="retention_days" value="${esc(retention)}" inputmode="numeric">
 <p class="sub" style="margin:6px 0 0">超期的记录从 D1 清理，R2 归档保留。</p>
 <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
-</form>`;
-  return page({ title: "存档", active: "settings", csrf, flash: readFlash(req), cookies }, body);
+</form>
+</div>`;
 }
 
 async function backupRun(env: Env): Promise<Response> {
@@ -1415,22 +1409,22 @@ async function backupRun(env: Env): Promise<Response> {
     const done = await runArchive(env);
     const total = done.reduce((n, d) => n + d.records, 0);
     return flashRedirect(
-      "/backup",
+      "/settings",
       "ok",
       done.length ? `归档完成：${done.length} 天，共 ${total} 条记录` : "没有需要归档的日期",
     );
   } catch (e) {
-    return flashRedirect("/backup", "err", `归档失败：${e instanceof Error ? e.message : e}`);
+    return flashRedirect("/settings", "err", `归档失败：${e instanceof Error ? e.message : e}`);
   }
 }
 
 async function backupSettings(env: Env, form: FormData): Promise<Response> {
   const days = parseInt(String(form.get("retention_days") ?? ""), 10);
   if (!Number.isFinite(days) || days < 1 || days > 3650) {
-    return flashRedirect("/backup", "err", "保留天数要是 1–3650 的整数");
+    return flashRedirect("/settings", "err", "保留天数要是 1–3650 的整数");
   }
   await setSetting(env, "archive.retention_days", String(days));
-  return flashRedirect("/backup", "ok", "已保存");
+  return flashRedirect("/settings", "ok", "已保存");
 }
 
 // ---------- 设置（账号 + 退出） ----------
@@ -1453,13 +1447,8 @@ async function accountPage(env: Env, req: Request): Promise<Response> {
 <p class="sub" style="margin:6px 0 0">至少 8 位，改完所有登录失效。</p>
 <div class="row" style="margin-top:18px"><button class="btn primary">保存</button></div>
 </form>
-<div class="card">
-<h2>记录</h2>
-<div class="row" style="gap:10px">
-<a class="btn" href="/export">导出</a>
-<a class="btn" href="/backup">存档</a>
-</div>
-</div>
+${await exportCard(env)}
+${await archiveCard(env, csrf)}
 <div class="card">
 <h2>退出</h2>
 <form method="post" action="/logout" style="margin:0">${csrfField(csrf)}<button class="btn">退出登录</button></form>
@@ -1579,9 +1568,9 @@ export async function handleAdmin(env: Env, req: Request, url: URL): Promise<Res
   if (path === "/" && method === "GET") return dashboardPage(env, req);
   if (path === "/bridges/new" && method === "GET") return newBridgePage(req);
   if (path === "/bridges" && method === "POST") return createBridge(env, req, form!);
-  if (path === "/export" && method === "GET") return exportPage(env, req);
+  if (path === "/export" && method === "GET") return redirect("/settings");
   if (path === "/export/download" && method === "GET") return exportDownload(env, url);
-  if (path === "/backup" && method === "GET") return backupPage(env, req);
+  if (path === "/backup" && method === "GET") return redirect("/settings");
   if (path === "/backup/run" && method === "POST") return backupRun(env);
   if (path === "/backup/settings" && method === "POST") return backupSettings(env, form!);
   if (path === "/conversations" && method === "GET") return conversationsPage(env, req);
