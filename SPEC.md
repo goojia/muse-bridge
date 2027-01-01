@@ -1,7 +1,7 @@
-# muse-bridge Cloudflare 版规格
+# muse-bridge 规格
 
-把 Go 版（../bridge）迁到 Cloudflare Workers + D1 + R2，免费额度内运行。
-行为以 Go 版 v2.5.2 为准，差异只在平台限制处。
+Cloudflare Workers + D1 + R2 实现，免费额度内运行。
+（原 Go 服务器版已移除，本仓库只保留 Cloudflare 版。）
 
 ## 环境（src/env.ts 已定义，不要改签名）
 
@@ -32,7 +32,7 @@ export interface Env {
 
 ## 数据库
 
-migrations/0001_init.sql 与 Go 版 schema 相同（bridges/bridge_tokens/
+migrations/0001_init.sql 的 schema（bridges/bridge_tokens/
 conversations/messages/jobs/admins/sessions/archive_state/settings/media_uploads）。
 媒体文件本体在 R2，media_json.local_path 存 R2 key（字段名沿用）。
 
@@ -74,7 +74,7 @@ MCP（src/mcp.ts）：
 清理过期上传/会话，archive_state 记录；S3/WebDAV 外部备份暂不做，
 设置页说明归档在 R2。
 
-## 行为要点（与 Go 版一致）
+## 行为要点
 
 - 允许名单空 = 谁都不收；群里 @/回复机器人触发，私聊直接触发；
   名单外触发消息记 blocked 提示（存 settings 表 blocked:{bridgeId}）。
@@ -82,7 +82,7 @@ MCP（src/mcp.ts）：
   Reap 过期租约（poll/pending/cron 时触发）。
 - reply draft 占位编辑、final 分段（4096）、Markdown 解析失败退纯文本、
   自动 ack；source=mcp 回复写 jobs.mcp_reply 不发 Telegram。
-- 接入提示词与 MCP 提示词文案从 Go 版 admin.go 的 onboardPrompt/mcpPrompt
+- 接入提示词与 MCP 提示词文案在 admin.ts 的 onboardPrompt/mcpPrompt
   原样移植（{base}/{slug}/{hook} 替换），令牌不进提示词。
 - typing：claim 后发一次 sendChatAction（不做保活循环，平台限制）。
 - 长轮询、在线升级不做。
