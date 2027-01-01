@@ -1,0 +1,19 @@
+name = "muse-bridge"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+
+[vars]
+PUBLIC_URL = "https://muse-bridge.urt.workers.dev"
+
+[[d1_databases]]
+binding = "DB"
+database_name = "muse-bridge"
+database_id = "632fcc42-855a-44dd-b206-0a058d240946"
+
+[[r2_buckets]]
+binding = "MEDIA"
+bucket_name = "muse-bridge"
+
+[triggers]
+crons = ["17 3 * * *"]
