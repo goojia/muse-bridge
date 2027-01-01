@@ -131,19 +131,21 @@ func (c *Client) Call(ctx context.Context, method string, payload any, out any) 
 	endpoint := c.factory.baseURL + "/bot" + c.token + "/" + method
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, body)
 	if err != nil {
-		return err
+		return c.redactToken(err)
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
 	}
 	resp, err := c.factory.http.Do(req)
 	if err != nil {
-		return fmt.Errorf("请求 telegram 失败: %w", err)
+		// *url.Error 的字符串含完整 URL，而 token 就在 URL 路径里：
+		// 不抹掉的话，上层一记日志就把 bot token 写进了日志文件。
+		return fmt.Errorf("请求 telegram 失败: %w", c.redactToken(err))
 	}
 	defer resp.Body.Close()
 	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return err
+		return c.redactToken(err)
 	}
 	var ar apiResp
 	if err := json.Unmarshal(raw, &ar); err != nil {
@@ -318,6 +320,37 @@ func RetryAfter(err error) int {
 		return ae.RetryAfter
 	}
 	return 0
+}
+
+// redactedError 是抹掉 token 后的错误外壳。
+//
+// 只改 Error() 字符串、保留 Unwrap 链：上层还要靠 errors.Is 判断
+// context 取消/超时，不能为了脱敏把错误链一起丢掉。
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string { return e.msg }
+func (e *redactedError) Unwrap() error { return e.err }
+
+// redactToken 把错误信息里的 bot token 替换为 ***。
+//
+// token 在请求 URL 的路径段里，*url.Error 会把整个 URL 拼进错误字符串；
+// 代理错误等场景下还可能出现转义形式，一并抹掉。
+func (c *Client) redactToken(err error) error {
+	if err == nil || c.token == "" {
+		return err
+	}
+	msg := err.Error()
+	redacted := strings.ReplaceAll(msg, c.token, "***")
+	if esc := url.PathEscape(c.token); esc != c.token {
+		redacted = strings.ReplaceAll(redacted, esc, "***")
+	}
+	if redacted == msg {
+		return err
+	}
+	return &redactedError{msg: redacted, err: err}
 }
 
 func truncate(s string, n int) string {

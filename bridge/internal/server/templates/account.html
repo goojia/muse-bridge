@@ -2,7 +2,7 @@
 <h1>账号</h1>
 <p class="sub">这里是登录后台用的账号。改密码要用新密码重新登录。</p>
 
-<form class="card" method="post" action="/account">
+<form class="card" method="post" action="/account"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
   <label>用户名</label>
   <input type="text" name="username" value="{{.Data.Username}}" required autocomplete="username">
 

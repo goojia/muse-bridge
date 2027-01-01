@@ -29,8 +29,8 @@ type Verdict struct {
 //   - 这条消息本身命中机器人了吗（私聊、@、引用）；
 //   - 发消息的人被允许吗。
 //
-// IngestUpdate 需要前者来决定「首个发送者自动绑定」是否成立——否则在关了
-// privacy mode 的群里，随便谁聊一句就会把桥认领走。
+// IngestUpdate 需要前者来决定一条没触发的消息要不要入库：
+// 名单内的人在群里闲聊可以留记录，陌生人的闲聊直接丢弃。
 func trigger(m *tg.Message, bot Bot) Verdict {
 	if m == nil {
 		return Verdict{Reason: "no_message"}
@@ -100,8 +100,8 @@ func trigger(m *tg.Message, bot Bot) Verdict {
 // 规则：
 //   - 机器人自己发的消息永不回复（防自激循环）；没命中机器人的消息也不回；
 //   - 发消息的人必须在 allowedUserIDs 里，否则不回复、也不入库；
-//   - 列表为空表示拒绝（no_allowed_users）。实际运行时它很少出现：
-//     空列表会在 IngestUpdate 里被「首个发送者自动绑定」接管。
+//   - 列表为空表示拒绝所有人（no_allowed_users），不存在自动认领：
+//     谁能用这座桥只能由管理员在后台填，第一个发消息的陌生人抢不走。
 //
 // 白名单按「人」而不是「会话」判断：群里任何成员都可能把机器人拉进来，
 // 按会话放行等于让整个群的人都能触发。

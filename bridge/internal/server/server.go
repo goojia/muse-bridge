@@ -10,6 +10,7 @@ package server
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -132,7 +133,14 @@ func (s *Server) withBridge(next http.HandlerFunc) http.HandlerFunc {
 	}
 }
 
-// withAdmin 校验后台会话。
+const csrfCookie = "mb_csrf"
+
+// withAdmin 校验后台会话；POST 还要校验 CSRF token。
+//
+// 只靠 SameSite=Lax 不够：同站子域、以及 Lax 对新建 cookie 的两分钟窗口
+// 都能让跨站表单带上会话 cookie。token 采用双提交：登录时下发 mb_csrf
+// cookie，后台每个 POST 表单带一个同值的隐藏字段，跨站页面读不到 cookie
+// 就拼不出这个字段。脚本调用可用 X-CSRF-Token 头代替表单字段。
 func (s *Server) withAdmin(next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c, err := r.Cookie(sessionCookie)
@@ -144,8 +152,42 @@ func (s *Server) withAdmin(next http.HandlerFunc) http.HandlerFunc {
 			http.Redirect(w, r, "/login", http.StatusSeeOther)
 			return
 		}
+		if r.Method == http.MethodPost && !validCSRF(r) {
+			http.Error(w, "CSRF token 校验失败，请刷新页面后重试", http.StatusForbidden)
+			return
+		}
 		next(w, r)
 	}
+}
+
+// validCSRF 比对 mb_csrf cookie 与表单字段 / 请求头里的 token。
+func validCSRF(r *http.Request) bool {
+	c, err := r.Cookie(csrfCookie)
+	if err != nil || c.Value == "" {
+		return false
+	}
+	got := r.Header.Get("X-CSRF-Token")
+	if got == "" {
+		// ParseForm 后 handler 再 ParseForm 是安全的，结果会被缓存复用。
+		_ = r.ParseForm()
+		got = r.PostFormValue("csrf_token")
+	}
+	return subtle.ConstantTimeCompare([]byte(got), []byte(c.Value)) == 1
+}
+
+// issueCSRF 下发一枚新的 CSRF token cookie 并返回其值。
+func issueCSRF(w http.ResponseWriter, r *http.Request) string {
+	token := secret.RandomHex(32)
+	http.SetCookie(w, &http.Cookie{
+		Name:     csrfCookie,
+		Value:    token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteLaxMode,
+		Secure:   r.TLS != nil,
+		MaxAge:   int(sessionTTL.Seconds()),
+	})
+	return token
 }
 
 // isNotFound 判断是否为"记录不存在"。

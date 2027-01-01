@@ -15,7 +15,9 @@ var ErrLeaseMismatch = errors.New("lease mismatch")
 
 // ClaimedMessage 是认领成功的一条待办，附带回复所需的全部上下文。
 type ClaimedMessage struct {
-	JobID        int64  `json:"job_id"`
+	JobID int64 `json:"job_id"`
+	// Source 是 telegram 或 mcp。mcp 的回复不发 Telegram，直接回给 MCP 调用方。
+	Source       string `json:"source"`
 	MessageID    int64  `json:"message_id"`
 	LeaseID      string `json:"lease_id"`
 	ChatID       int64  `json:"chat_id"`
@@ -174,7 +176,7 @@ func (q *Queue) Claim(ctx context.Context, bridgeID int64, limit, leaseSeconds, 
 func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, error) {
 	var cm ClaimedMessage
 	err := tx.QueryRowContext(ctx,
-		`SELECT j.id, j.message_id, j.attempts, j.lease_id,
+		`SELECT j.id, j.message_id, j.attempts, j.lease_id, m.source,
 		        m.tg_message_id, COALESCE(m.sender_id,0), COALESCE(m.sender_name,''),
 		        m.text, m.content_kind, COALESCE(m.content_hint,''),
 		        COALESCE(m.reply_to_tg_id,0), m.created_at, m.is_mention, m.is_reply_to_bot,
@@ -183,7 +185,7 @@ func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, 
 		   JOIN messages m ON m.id = j.message_id
 		   JOIN conversations c ON c.id = m.conversation_id
 		  WHERE j.id=?`, jobID).Scan(
-		&cm.JobID, &cm.MessageID, &cm.Attempts, &cm.LeaseID,
+		&cm.JobID, &cm.MessageID, &cm.Attempts, &cm.LeaseID, &cm.Source,
 		&cm.TgMessageID, &cm.FromID, &cm.FromName,
 		&cm.Text, &cm.ContentKind, &cm.ContentHint,
 		&cm.ReplyToTgID, &cm.CreatedAt, &cm.IsMention, &cm.IsReplyToBot,
@@ -281,7 +283,8 @@ func (q *Queue) Fail(ctx context.Context, jobID int64, leaseID, reason string, n
 func (q *Queue) Replay(ctx context.Context, jobID, now int64) error {
 	res, err := q.st.DB().ExecContext(ctx,
 		`UPDATE jobs SET status='pending', attempts=0, next_retry_at=0,
-		        last_error=NULL, updated_at=? WHERE id=? AND status='dead'`, now, jobID)
+		        last_error=NULL, mcp_reply=NULL, mcp_reply_at=0,
+		        updated_at=? WHERE id=? AND status='dead'`, now, jobID)
 	if err != nil {
 		return err
 	}

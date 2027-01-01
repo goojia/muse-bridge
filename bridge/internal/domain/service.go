@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"strconv"
 	"strings"
 	"time"
@@ -74,35 +73,26 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 	bot := Bot{ID: b.BotID, Username: b.BotUsername}
 	allowed := parseIDs(b.AllowedUserIDs)
 
-	// 名单为空 = 这座桥还没人认领：第一个真正发来消息的人自动成为唯一允许者。
-	//
-	// 三个限定条件都是必要的：
-	//   - 只认 trigger 成立的消息。关掉 privacy mode 的群里，非 @ 的闲聊
-	//     也会到达 webhook，若拿它来绑定，随便谁聊一句就把桥认领走了；
-	//   - 只认真人，机器人和频道身份（from 为 nil）不能绑定；
-	//   - 绑定是一次带条件的 UPDATE，两个陌生人同时发消息时只有一个人抢得到。
-	if len(allowed) == 0 && m.From != nil && !m.From.IsBot && trigger(m, bot).ShouldReply {
-		ok, err := s.Store.ClaimFirstSender(ctx, b.ID, m.From.ID, now)
-		switch {
-		case err != nil:
-			log.Printf("%s 绑定首个发送者失败: %v", b.Slug, err)
-		case ok:
-			allowed = []int64{m.From.ID}
-			log.Printf("%s 已绑定第一个发送者 %d（%s）", b.Slug, m.From.ID, m.From.DisplayName())
-		default:
-			// 抢输了：同时还有别人在发消息，并且已经先绑上了。
-			// 重新读一次，按库里的真实名单来判断这条消息。
-			if fresh, ferr := s.Store.GetBridgeByID(ctx, b.ID); ferr == nil {
-				allowed = parseIDs(fresh.AllowedUserIDs)
-			}
-		}
-	}
-
+	// 名单为空就是谁都不收，不再有「首个发送者自动绑定」：
+	// 机器人用户名一旦被人知道，陌生人抢先发一条就能把桥认领走，
+	// 真正的主人反而被挡在外面。谁能用只能由管理员在后台填；
+	// 被挡下的触发消息会在后台详情页显示发送者 ID，方便管理员照着填。
 	verdict := Classify(m, bot, allowed)
-	switch verdict.Reason {
-	case "no_allowed_users", "no_sender", "user_not_allowed":
+	switch {
+	case verdict.Reason == "no_allowed_users" || verdict.Reason == "no_sender" ||
+		verdict.Reason == "user_not_allowed":
 		s.noteBlocked(b, m, now)
 		return IngestResult{Reason: verdict.Reason}, nil
+	case verdict.Reason == "self_message" || strings.HasPrefix(verdict.Reason, "unsupported_chat_"):
+		// 机器人自己的消息出站时已经记过流水，频道消息不属于任何对话，都不入库。
+		return IngestResult{Reason: verdict.Reason}, nil
+	case !verdict.ShouldReply:
+		// 群里没 @ 机器人的闲聊：只有名单内的人才留记录（完整对话），
+		// 陌生人的直接丢弃，否则关掉 privacy mode 的群会把记录页刷满，
+		// 还会把陌生人的聊天内容长期存下来。
+		if m.From == nil || !containsID(allowed, m.From.ID) {
+			return IngestResult{Reason: verdict.Reason}, nil
+		}
 	}
 	text, kind, hint := m.Content()
 
@@ -137,7 +127,7 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 		in.CreatedAt = now
 	}
 
-	id, created, err := s.Store.IngestInbound(ctx, in, now)
+	id, _, created, err := s.Store.IngestInbound(ctx, in, now)
 	if err != nil {
 		return IngestResult{}, err
 	}
@@ -151,8 +141,35 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 	}, nil
 }
 
+// IngestMCP 把一条经 MCP 发来的消息入队，返回任务 id。
+//
+// 它和 Telegram 消息共用同一条队列：Muse 照常 /poll 认领、/reply 回复，
+// 区别只在回复的去向——source=mcp 的任务回复不发 Telegram，
+// 而是写回任务本身，由 MCP 调用方等着取走（见 SendReply 的 MCP 分支）。
+// 会话用 chat_id=0 的固定「MCP」会话，后台记录页里能看到完整往来。
+func (s *Service) IngestMCP(ctx context.Context, b *store.Bridge, text string, now int64) (jobID, messageID int64, err error) {
+	in := &store.Inbound{
+		BridgeID:    b.ID,
+		ChatID:      0,
+		ChatType:    "mcp",
+		ChatTitle:   "MCP",
+		Direction:   "in",
+		Source:      "mcp",
+		SenderName:  "mcp",
+		Text:        text,
+		ContentKind: "text",
+		NeedsReply:  true,
+		ReplyReason: "mcp",
+		CreatedAt:   now,
+	}
+	messageID, jobID, _, err = s.Store.IngestInbound(ctx, in, now)
+	return jobID, messageID, err
+}
+
 // ReplyResult 是一次回复的结果。
 type ReplyResult struct {
+	// Source 是 telegram 或 mcp，告诉调用方回复实际去了哪里。
+	Source      string  `json:"source"`
 	TgMessageID int64   `json:"tg_message_id"`
 	Parts       int     `json:"parts"`
 	Draft       bool    `json:"draft"`
@@ -186,6 +203,9 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 	if strings.TrimSpace(text) == "" {
 		text = "…"
 	}
+	if job.Source == "mcp" {
+		return s.replyMCP(ctx, b, job, leaseID, text, mode)
+	}
 	// Telegram 的老式 Markdown 只认单个 * 表示加粗，模型却习惯输出 **粗体**。
 	// 不归一化的话 * 会被当成一对空实体吞掉，结果是文字不加粗、也不报错。
 	if parseMode == "Markdown" {
@@ -202,7 +222,7 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 
 	limit := 3800
 	parts := splitText(text, limit)
-	res := &ReplyResult{Parts: len(parts), Draft: mode == "draft"}
+	res := &ReplyResult{Source: "telegram", Parts: len(parts), Draft: mode == "draft"}
 
 	send := func(body string, replyTo int64) (int64, error) {
 		sent, err := callWithRetry(ctx, func() (*tg.SentMessage, error) {
@@ -274,6 +294,34 @@ func (s *Service) SendReply(ctx context.Context, b *store.Bridge, jobID int64, l
 		if err := s.Queue.Ack(ctx, job.JobID, leaseID, s.Now()); err != nil {
 			return res, err
 		}
+	}
+	return res, nil
+}
+
+// replyMCP 处理 MCP 来源任务的回复：不碰 Telegram。
+//
+// draft 只更新任务上的中间稿，MCP 调用方能看到进度但不会提前返回；
+// final 把回复写回任务并定稿、记录出站流水，然后强制 ack——
+// 对 MCP 调用方来说「回复已交付」就是任务完成，再等 Muse 单独 ack
+// 只会让同步等待的调用方多等一轮。parse_mode 在这里没有意义，原文交付。
+func (s *Service) replyMCP(ctx context.Context, b *store.Bridge, job *store.JobContext,
+	leaseID, text, mode string) (*ReplyResult, error) {
+	now := s.Now()
+	if mode == "draft" {
+		if err := s.Store.SetMcpReply(ctx, job.JobID, text, false, now); err != nil {
+			return nil, err
+		}
+		return &ReplyResult{Source: "mcp", Parts: 1, Draft: true}, nil
+	}
+	if _, err := s.Store.InsertOutboundMCP(ctx, b.ID, job.ConversationID, text, now); err != nil {
+		return nil, err
+	}
+	if err := s.Store.SetMcpReply(ctx, job.JobID, text, true, now); err != nil {
+		return nil, err
+	}
+	res := &ReplyResult{Source: "mcp", Parts: 1}
+	if err := s.Queue.Ack(ctx, job.JobID, leaseID, now); err != nil {
+		return res, err
 	}
 	return res, nil
 }

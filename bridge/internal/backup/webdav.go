@@ -64,9 +64,12 @@ func (w *webdav) objectURL(key string) (*url.URL, error) {
 		return nil, err
 	}
 	dir := normalizePath(u.Path)
-	segs := strings.Split(escapePath(key), "/")
-	u.Path = dir + "/" + strings.Join(segs, "/")
-	u.RawPath = ""
+	// Path 放未转义版本、RawPath 放转义版本（与 s3.go 一致）：
+	// 若把转义后的字符串塞进 Path 又清空 RawPath，url.String() 会把
+	// %XX 里的 % 再编成 %25，前缀含中文/空格时文件就传到错误的名字下。
+	decoded := dir + "/" + key
+	u.Path = decoded
+	u.RawPath = escapePath(decoded)
 	return u, nil
 }
 
@@ -156,7 +159,7 @@ func (w *webdav) Ping(ctx context.Context) error {
 	}
 	dir := normalizePath(u.Path)
 	u.Path = dir + "/"
-	u.RawPath = ""
+	u.RawPath = escapePath(u.Path)
 
 	// PROPFIND Depth:0 只查目录本身，代价最小。
 	req, err := http.NewRequestWithContext(ctx, "PROPFIND", u.String(), strings.NewReader(

@@ -16,20 +16,26 @@ type JobContext struct {
 	Attempts       int
 	LeaseID        string
 	ReplyTgID      int64
-	ChatID         int64
-	ChatType       string
-	ChatTitle      string
-	TgMessageID    int64
-	ReplyToTgID    int64
-	Text           string
-	ContentKind    string
-	ContentHint    string
-	SenderName     string
-	CreatedAt      int64
+	// Source 是 telegram 或 mcp，决定回复走 Telegram 还是回给 MCP 调用方。
+	Source      string
+	McpReply    string
+	McpReplyAt  int64
+	LastError   string
+	ChatID      int64
+	ChatType    string
+	ChatTitle   string
+	TgMessageID int64
+	ReplyToTgID int64
+	Text        string
+	ContentKind string
+	ContentHint string
+	SenderName  string
+	CreatedAt   int64
 }
 
 const jobSelect = `SELECT j.id, j.message_id, j.bridge_id, m.conversation_id, j.status, j.attempts,
-       COALESCE(j.lease_id,''), j.reply_tg_id, c.chat_id, c.chat_type, COALESCE(c.title,''),
+       COALESCE(j.lease_id,''), j.reply_tg_id, m.source, COALESCE(j.mcp_reply,''),
+       j.mcp_reply_at, COALESCE(j.last_error,''), c.chat_id, c.chat_type, COALESCE(c.title,''),
        COALESCE(m.tg_message_id,0), COALESCE(m.reply_to_tg_id,0), m.text, m.content_kind,
        COALESCE(m.content_hint,''), COALESCE(m.sender_name,''), m.created_at
   FROM jobs j
@@ -41,7 +47,8 @@ func (s *Store) GetJob(ctx context.Context, jobID int64) (*JobContext, error) {
 	var j JobContext
 	err := s.db.QueryRowContext(ctx, jobSelect+` WHERE j.id=?`, jobID).Scan(
 		&j.JobID, &j.MessageID, &j.BridgeID, &j.ConversationID, &j.Status, &j.Attempts,
-		&j.LeaseID, &j.ReplyTgID, &j.ChatID, &j.ChatType, &j.ChatTitle,
+		&j.LeaseID, &j.ReplyTgID, &j.Source, &j.McpReply, &j.McpReplyAt, &j.LastError,
+		&j.ChatID, &j.ChatType, &j.ChatTitle,
 		&j.TgMessageID, &j.ReplyToTgID, &j.Text, &j.ContentKind,
 		&j.ContentHint, &j.SenderName, &j.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -65,4 +72,18 @@ func (s *Store) CountJobs(ctx context.Context, bridgeID int64, status string) (i
 	err := s.db.QueryRowContext(ctx,
 		`SELECT COUNT(*) FROM jobs WHERE bridge_id=? AND status=?`, bridgeID, status).Scan(&n)
 	return n, err
+}
+
+// SetMcpReply 保存 MCP 来源任务的回复。final=true 时置 mcp_reply_at，
+// MCP 调用方看到它就知道回复已定稿（draft 阶段只更新文本，不置位）。
+func (s *Store) SetMcpReply(ctx context.Context, jobID int64, text string, final bool, now int64) error {
+	if final {
+		_, err := s.db.ExecContext(ctx,
+			`UPDATE jobs SET mcp_reply=?, mcp_reply_at=?, updated_at=? WHERE id=?`,
+			text, now, now, jobID)
+		return err
+	}
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE jobs SET mcp_reply=?, updated_at=? WHERE id=?`, text, now, jobID)
+	return err
 }

@@ -196,9 +196,44 @@ agent 都会被叫醒，醒来 `poll` 却只领得到自己那座桥的消息，
 
 `slug` 只是公开标识（详情页标题旁就印着），只能读到一个数字，不是凭据。
 
-`/reply` 的任务 id 字段是 `id`；`mode` 只能是 `draft` 或 `final`，省略按 `final` 处理
+/reply` 的任务 id 字段是 `id`；`mode` 只能是 `draft` 或 `final`，省略按 `final` 处理
 （`draft` 建占位消息、后续调用编辑同一条，`final` 定稿并自动 ack）。字段名写错会被拒（400），
 不会静默当成别的字段。
+
+每条认领到的消息带 `source` 字段：`telegram` 或 `mcp`（见下节）。
+MCP 来的消息处理方式完全一样，只是回复不发 Telegram，而是直接回给 MCP 调用方。
+
+## MCP 入口
+
+外部 MCP 客户端（另一个 AI、脚本、自动化工具）可以直接给 Muse 发消息并同步等回复，
+不经过 Telegram。端点是 `POST https://<域名>/mcp`（Streamable HTTP，无状态），
+鉴权用桥令牌：`Authorization: Bearer <桥令牌>`，和 Muse 接入 API 同一枚。
+
+两个工具：
+
+| 工具 | 参数 | 说明 |
+|---|---|---|
+| `send_message` | `text`，`wait_seconds`（默认 120，最大 600） | 消息进同一条租约队列，阻塞等 Muse 回复后直接返回；超时返回 `job_id` |
+| `get_reply` | `job_id`，`wait_seconds`（默认 0） | 按 `job_id` 查状态/回复，可继续阻塞等 |
+
+```bash
+curl -X POST https://<域名>/mcp \
+  -H "Authorization: Bearer <桥令牌>" \
+  -H "Content-Type: application/json" \
+  -d '{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"帮我总结一下今天的待办","wait_seconds":180}}}'
+```
+
+几个取舍：
+
+- **共用队列**：MCP 消息和 Telegram 消息进同一个租约队列，hook 的
+  `/pending-count` 照常能把 Muse 叫醒，Muse 侧不用改任何东西；
+  后台记录页里 MCP 往来单独成一个「MCP」会话，照样可查、可导出、可归档。
+- **回复只回调用方**：`source=mcp` 的任务回复写回任务本身，MCP 调用阻塞等着，
+  回复一到立刻返回。draft 只更新中间稿，不会提前返回；final 定稿并自动 ack。
+- **断线不丢**：回复存在数据库里，调用方超时或断开后用 `get_reply` 还能取到；
+  进程升级重启也不丢。
+- **令牌即权限**：持有桥令牌就能给 Muse 发消息（等同于能指挥它），
+  令牌不要给不信任的工具；怀疑泄露就在后台轮转。
 
 ## 管理后台
 
@@ -327,7 +362,8 @@ PUT / DELETE / PROPFIND 三件事。
   密文与机器人 token 同一把钥匙，所以密钥泄露等于两者一起泄露——
   这也是把 `BRIDGE_SECRET` 只放环境变量、不进库的原因。
 - webhook：`X-Telegram-Bot-Api-Secret-Token` 必须匹配，不匹配直接 403。**没有 fail-open**。
-- 后台：就是域名首页，未登录只有登录页；CSP 只允许同源自带脚本（复制按钮）、登录失败按 IP 限流。
+- 后台：就是域名首页，未登录只有登录页；CSP 只允许同源自带脚本（复制按钮）、登录失败按 IP 限流；
+  所有 POST 表单带 CSRF token（双提交校验），不只靠 SameSite cookie。
 - 允许列表：按「发消息的人」（@userinfobot 给的数字 ID）过滤，不看会话。
   名单外的人无论私聊还是在群里 @ 都不会入库，也不排队。
   留空表示谁都不收（fail-closed），不存在"忘了配就等于全网可用"。

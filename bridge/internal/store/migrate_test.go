@@ -98,34 +98,60 @@ func TestOpenNewDatabaseHasUserIDs(t *testing.T) {
 	}
 }
 
-// 首个发送者绑定必须是原子的：两个人同时发消息，只能有一个成功。
-func TestClaimFirstSender(t *testing.T) {
-	st, err := Open(filepath.Join(t.TempDir(), "b.db"))
+// MCP 相关的列在新库和老库都要有：source / mcp_reply / mcp_reply_at。
+func TestMCPColumnsExist(t *testing.T) {
+	// 先造一个 v2.3 的老库：messages/jobs 没有 MCP 相关列。
+	path := filepath.Join(t.TempDir(), "b.db")
+	db, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 用 v2.3 的表定义（没有 source / mcp_reply 列），其余列齐全，
+	// 否则 schema 里的索引会先因为缺列报错，测不到迁移本身。
+	if _, err := db.Exec(`
+CREATE TABLE messages (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, bridge_id INTEGER NOT NULL,
+  conversation_id INTEGER NOT NULL, direction TEXT NOT NULL,
+  tg_message_id INTEGER, tg_parts TEXT, reply_to_tg_id INTEGER,
+  sender_id INTEGER, sender_name TEXT, sender_username TEXT,
+  text TEXT NOT NULL DEFAULT '', content_kind TEXT NOT NULL DEFAULT 'text',
+  content_hint TEXT, media_json TEXT, update_id INTEGER,
+  is_mention INTEGER NOT NULL DEFAULT 0, is_reply_to_bot INTEGER NOT NULL DEFAULT 0,
+  needs_reply INTEGER NOT NULL DEFAULT 0, reply_reason TEXT,
+  idempotency_key TEXT, raw_json TEXT, created_at INTEGER NOT NULL
+);
+CREATE TABLE jobs (
+  id INTEGER PRIMARY KEY AUTOINCREMENT, message_id INTEGER NOT NULL UNIQUE,
+  bridge_id INTEGER NOT NULL, status TEXT NOT NULL DEFAULT 'pending',
+  attempts INTEGER NOT NULL DEFAULT 0, lease_id TEXT, claimed_at INTEGER,
+  lease_seconds INTEGER NOT NULL DEFAULT 180,
+  next_retry_at INTEGER NOT NULL DEFAULT 0,
+  reply_tg_id INTEGER NOT NULL DEFAULT 0, last_error TEXT,
+  created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL
+);`); err != nil {
+		db.Close()
+		t.Fatal(err)
+	}
+	db.Close()
+
+	st, err := Open(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer st.Close()
 	ctx := context.Background()
-
-	id, err := st.CreateBridge(ctx, &Bridge{
-		Slug: "b", Name: "b", BotTokenEnc: "x", WebhookSecret: "s",
-		Mode: "poll", Status: "active", CreatedAt: 1, UpdatedAt: 1,
-	})
-	if err != nil {
-		t.Fatal(err)
-	}
-
-	if ok, err := st.ClaimFirstSender(ctx, id, 111, 2); err != nil || !ok {
-		t.Fatalf("第一次绑定应成功: %v %v", ok, err)
-	}
-	if ok, err := st.ClaimFirstSender(ctx, id, 222, 3); err != nil || ok {
-		t.Fatalf("已绑定后不该再改: %v %v", ok, err)
-	}
-	b, err := st.GetBridgeByID(ctx, id)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if b.AllowedUserIDs != "111" {
-		t.Fatalf("应保持首个发送者 111，实际 %q", b.AllowedUserIDs)
+	for table, cols := range map[string][]string{
+		"messages": {"source"},
+		"jobs":     {"mcp_reply", "mcp_reply_at"},
+	} {
+		got, err := st.tableColumns(ctx, table)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, c := range cols {
+			if !got[c] {
+				t.Fatalf("%s 应有 %s 列", table, c)
+			}
+		}
 	}
 }

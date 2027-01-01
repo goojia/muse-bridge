@@ -20,6 +20,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -306,10 +307,12 @@ func List(dir string) ([]*DayFile, error) {
 	var out []*DayFile
 	for _, e := range entries {
 		name := e.Name()
-		if e.IsDir() || filepath.Ext(name) != ".gz" {
+		// 必须带完整后缀才算归档文件：只看 .gz 的话，用户随手放进来的
+		// x.gz 这类短文件名会在下面切片时越界 panic，把备份状态页打崩。
+		if e.IsDir() || !strings.HasSuffix(name, ".jsonl.gz") {
 			continue
 		}
-		day := name[:len(name)-len(".jsonl.gz")]
+		day := strings.TrimSuffix(name, ".jsonl.gz")
 		if _, err := time.Parse(DayLayout, day); err != nil {
 			continue // 不是我们生成的文件，忽略
 		}

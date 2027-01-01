@@ -167,7 +167,7 @@
       <a href="/backup" class="{{if eq .Active "backup"}}on{{end}}">备份</a>
       <a href="/upgrade" class="{{if eq .Active "upgrade"}}on{{end}}">升级</a>
       <a href="/account" class="{{if eq .Active "account"}}on{{end}}">账号</a>
-      {{if .Admin}}<form method="post" action="/logout"><button class="btn" style="padding:6px 10px">退出</button></form>{{end}}
+      {{if .Admin}}<form method="post" action="/logout"><input type="hidden" name="csrf_token" value="{{.CSRF}}"><button class="btn" style="padding:6px 10px">退出</button></form>{{end}}
     </nav>
   </div>
 </header>

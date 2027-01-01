@@ -37,7 +37,7 @@
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-bottom:12px">
     <h2 style="margin:0">版本</h2>
-    <form method="post" action="/upgrade/check" style="margin:0">
+    <form method="post" action="/upgrade/check" style="margin:0"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
       <button class="btn" {{if .Data.Status.Running}}disabled{{end}}>检查更新</button>
     </form>
   </div>
@@ -87,7 +87,7 @@
         {{if .Data.Status.Latest.PublishedAt}}（发布于 {{.Data.Status.Latest.PublishedAt.Format "2006-01-02"}}）{{end}}。
         旧版本会备份成 <code>{{.Data.Status.SelfPath}}.bak</code>，需要时可以回滚。
       </p>
-      <form method="post" action="/upgrade/apply" style="margin:0">
+      <form method="post" action="/upgrade/apply" style="margin:0"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
         <label style="display:flex;gap:8px;align-items:flex-start;margin:0 0 12px">
           <input type="checkbox" name="confirm" value="1" required style="width:auto;margin-top:3px">
           <span style="color:var(--text);font-size:13px">我知道升级会重启服务，正在处理的回复可能被打断。</span>
@@ -97,7 +97,7 @@
     </div>
     {{else}}
     <div class="danger-zone">
-      <form method="post" action="/upgrade/rollback" style="margin:0">
+      <form method="post" action="/upgrade/rollback" style="margin:0"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
         <label style="display:flex;gap:8px;align-items:flex-start;margin:0 0 12px">
           <input type="checkbox" name="confirm" value="1" required style="width:auto;margin-top:3px">
           <span style="color:var(--text);font-size:13px">用上次升级前的备份覆盖当前二进制（重启后生效）。</span>
@@ -132,7 +132,7 @@
     应该由你决定什么时候开始。
   </p>
 
-  <form method="post" action="/upgrade/config">
+  <form method="post" action="/upgrade/config"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
     <label>升级通道</label>
     <select name="channel">
       <option value="release" {{if eq .Data.Status.Config.Channel "release"}}selected{{end}}>release（正式版）</option>

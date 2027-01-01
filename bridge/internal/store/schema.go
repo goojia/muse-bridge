@@ -60,6 +60,9 @@ CREATE TABLE IF NOT EXISTS messages (
   bridge_id       INTEGER NOT NULL REFERENCES bridges(id) ON DELETE CASCADE,
   conversation_id INTEGER NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
   direction       TEXT    NOT NULL,
+  -- 消息来源：telegram 或 mcp。MCP 来的消息回复不走 Telegram，
+  -- 而是写回 jobs.mcp_reply 由 MCP 调用方取走，靠这一列区分。
+  source          TEXT    NOT NULL DEFAULT 'telegram',
   tg_message_id   INTEGER,
   tg_parts        TEXT,
   reply_to_tg_id  INTEGER,
@@ -100,6 +103,9 @@ CREATE TABLE IF NOT EXISTS jobs (
   next_retry_at INTEGER NOT NULL DEFAULT 0,
   -- draft 阶段创建的占位消息在 Telegram 里的 id，final 复用它做最后一次编辑。
   reply_tg_id   INTEGER NOT NULL DEFAULT 0,
+  -- MCP 来源任务的回复文本（draft 阶段是中间稿，final 后 mcp_reply_at 置位）。
+  mcp_reply     TEXT,
+  mcp_reply_at  INTEGER NOT NULL DEFAULT 0,
   last_error    TEXT,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL

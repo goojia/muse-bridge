@@ -53,6 +53,15 @@ func TestCompare(t *testing.T) {
 		{"v1.2.3", "v1.2.3-rc1", 1},
 		{"v1.2.3-rc1", "v1.2.3", -1},
 		{"v1.2.3-rc2", "v1.2.3-rc1", 1},
+		// 后缀里的数字按数值比，不是字典序：rc10 比 rc2 新。
+		{"v1.2.3-rc10", "v1.2.3-rc2", 1},
+		{"v1.2.3-rc2", "v1.2.3-rc10", -1},
+		{"v1.2.3-beta10", "v1.2.3-beta2", 1},
+		// 点分段逐段比，段数少的一方在前面都相等时更旧。
+		{"v1.2.3-rc.2", "v1.2.3-rc.10", -1},
+		{"v1.2.3-rc1", "v1.2.3-rc1.1", -1},
+		{"v1.2.3-alpha", "v1.2.3-beta", -1},
+		{"v1.2.3-alpha.1", "v1.2.3-alpha.beta", -1},
 	}
 	for _, c := range cases {
 		if got := Compare(mustParse(c.a), mustParse(c.b)); got != c.want {
@@ -84,6 +93,12 @@ func TestIsNewer(t *testing.T) {
 		{"v1.0.1", "v1.0.0", false},
 		// dev 是自己编译的版本，任何正式版都比它新。
 		{"dev", "v1.0.0", true},
+		// 当前是 rc 版：同号正式版和更高的 rc 都算更新。
+		{"v1.2.3-rc1", "v1.2.3", true},
+		{"v1.2.3-rc1", "v1.2.3-rc2", true},
+		{"v1.2.3-rc2", "v1.2.3-rc10", true},
+		{"v1.2.3-rc1", "v1.2.3-rc1", false},
+		{"v1.2.3", "v1.2.3-rc1", false},
 		// 提交哈希无从比较，宁可不升也不要降级。
 		{"2249451", "v1.0.0", false},
 		// 候选版本号解析不出来时也不升。
@@ -112,12 +127,15 @@ func TestAssetName(t *testing.T) {
 }
 
 func TestIsComparable(t *testing.T) {
-	for _, v := range []string{"v1.2.3", "1.0.0", "dev"} {
+	// 预发布号也算可比较：升到 rc 版后自动升级不能就此失效。
+	for _, v := range []string{"v1.2.3", "1.0.0", "dev", "v1.2.3-rc1", "v2.0.0-beta.2"} {
 		if !IsComparable(v) {
 			t.Fatalf("%q 应可比较", v)
 		}
 	}
-	for _, v := range []string{"2249451", "abc1234", "v1.2.3-4-gabc123", ""} {
+	// 提交哈希解析不出 semver；git describe 后缀实际比正式版新，
+	// 参与比较会被自动升级降级，两者都排除。
+	for _, v := range []string{"2249451", "abc1234", "v1.2.3-4-gabc123", "v1.2.3-4-gabc123-dirty", ""} {
 		if IsComparable(v) {
 			t.Fatalf("%q 不应可比较", v)
 		}
@@ -133,6 +151,10 @@ func TestNeedsUpdate(t *testing.T) {
 		{"v1.0.0", "v1.0.1", true},
 		{"v1.0.1", "v1.0.0", false},
 		{"v1.0.0", "v1.0.0", false},
+		// 当前是 rc 版：升到同号正式版或更高的 rc 都该执行。
+		{"v1.2.3-rc1", "v1.2.3", true},
+		{"v1.2.3-rc1", "v1.2.3-rc2", true},
+		{"v1.2.3-rc1", "v1.2.2", false},
 		// dev 可以被手动升级成任何正式版。
 		{"dev", "v1.0.0", true},
 		// 提交哈希无法比较：手动升级允许，自动升级由 IsComparable 拦住。

@@ -39,7 +39,7 @@
         <td>{{if .ChatTitle}}{{.ChatTitle}}{{else}}{{.ChatID}}{{end}}</td>
         <td style="max-width:320px">{{truncate .Text 120}}</td>
         <td style="max-width:220px;color:var(--err)">{{truncate .LastError 100}}</td>
-        <td><form method="post" action="/jobs/{{.JobID}}/replay" style="margin:0"><button class="btn">重放</button></form></td>
+        <td><form method="post" action="/jobs/{{.JobID}}/replay" style="margin:0"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn">重放</button></form></td>
       </tr>
     {{end}}
     </tbody>

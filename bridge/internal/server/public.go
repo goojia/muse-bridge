@@ -51,6 +51,10 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	// v2 新增：回复经桥转发，既拿到完整出站记录，也让 Muse 永远看不到 bot token。
 	mux.HandleFunc("POST /reply", s.withBridge(s.handleReply))
 
+	// MCP 入口：外部 MCP 客户端用桥令牌给 Muse 发消息，回复直达调用方。
+	mux.HandleFunc("POST /mcp", s.withBridge(s.handleMCP))
+	mux.HandleFunc("GET /mcp", s.withBridge(s.handleMCPGet))
+
 	// Telegram webhook：URL 里带 slug，secret 走请求头。
 	mux.HandleFunc("POST /tg/{slug}", s.handleWebhook)
 }
@@ -158,6 +162,9 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 		if client, cerr := s.svc.Client(r.Context(), b); cerr == nil {
 			deadline := now + lease
 			for _, m := range msgs {
+				if m.Source == "mcp" {
+					continue // MCP 消息没有 Telegram 会话，不发"输入中"
+				}
 				chatID := m.ChatID
 				s.svc.Typing.Start(m.JobID, chatID, deadline, func(ctx context.Context) error {
 					return client.SendChatAction(ctx, chatID, "typing")
@@ -169,6 +176,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	for _, m := range msgs {
 		out = append(out, map[string]any{
 			"id":                  m.JobID,
+			"source":              m.Source,
 			"message_id":          m.TgMessageID,
 			"chat_id":             m.ChatID,
 			"chat_type":           m.ChatType,
@@ -358,7 +366,7 @@ func (s *Server) handleReply(w http.ResponseWriter, r *http.Request) {
 		s.svc.Typing.Stop(body.ID)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"ok": true, "tg_message_id": res.TgMessageID, "parts": res.Parts,
+		"ok": true, "source": res.Source, "tg_message_id": res.TgMessageID, "parts": res.Parts,
 		"draft": res.Draft, "sent_ids": res.SentIDs,
 	})
 }

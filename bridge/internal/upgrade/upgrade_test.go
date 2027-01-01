@@ -140,6 +140,84 @@ func TestCheckSkipsPrereleaseByDefault(t *testing.T) {
 	}
 }
 
+// API 按创建时间倒序返回：v2.0.0 之后补发的 v1.9.1 热修排在前面，
+// 但选版必须按版本号大小，不能把人"升级"到旧版本。
+func TestCheckPicksHighestSemverNotNewestCreated(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.setAsset("bridge-linux-amd64", []byte("bin"))
+	f.addRelease("v1.9.1", false, "bridge-linux-amd64") // 后补发的热修，排最前
+	f.addRelease("v2.0.0", false, "bridge-linux-amd64")
+	f.addRelease("v1.9.0", false, "bridge-linux-amd64")
+
+	rel, err := f.client(t, "v1.9.0", ChannelRelease).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == nil || rel.Tag != "v2.0.0" {
+		t.Fatalf("应按版本号选最高的 v2.0.0，得到 %+v", rel)
+	}
+}
+
+// tag 解析不出版本号的 Release 不能挡路，后面的正常发布照样要选中。
+func TestCheckSkipsUnparseableTag(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.setAsset("bridge-linux-amd64", []byte("bin"))
+	f.addRelease("nightly-2027", false, "bridge-linux-amd64")
+	f.addRelease("v1.2.0", false, "bridge-linux-amd64")
+
+	rel, err := f.client(t, "v1.0.0", ChannelRelease).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == nil || rel.Tag != "v1.2.0" {
+		t.Fatalf("应跳过无法解析的 tag 选中 v1.2.0，得到 %+v", rel)
+	}
+}
+
+// 同一版本号发布两次时，保留 API 顺序靠前的（创建时间更新的）那次。
+func TestCheckTieKeepsEarlierInAPIOrder(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.setAsset("bridge-linux-amd64", []byte("bin"))
+	f.addRelease("v1.2.0", false, "bridge-linux-amd64")
+	f.addRelease("v1.2.0", false, "bridge-linux-amd64")
+	f.releases[0].Name = "v1.2.0 重新发布"
+	f.releases[1].Name = "v1.2.0 首次发布"
+
+	rel, err := f.client(t, "v1.0.0", ChannelRelease).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == nil || rel.Name != "v1.2.0 重新发布" {
+		t.Fatalf("同版本应保留 API 顺序靠前的发布，得到 %+v", rel)
+	}
+}
+
+// prerelease 通道下同样按版本号选：v2.0.0-rc1 比 v1.9.9 新，
+// 但同号的 v2.0.0 正式版比 rc 更新。
+func TestCheckPrereleaseChannelPicksHighestSemver(t *testing.T) {
+	f := newFakeGitHub(t)
+	f.setAsset("bridge-linux-amd64", []byte("bin"))
+	f.addRelease("v1.9.9", false, "bridge-linux-amd64")
+	f.addRelease("v2.0.0-rc1", true, "bridge-linux-amd64")
+
+	rel, err := f.client(t, "v1.9.9", ChannelPrerelease).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == nil || rel.Tag != "v2.0.0-rc1" {
+		t.Fatalf("prerelease 通道应选 v2.0.0-rc1，得到 %+v", rel)
+	}
+
+	f.addRelease("v2.0.0", false, "bridge-linux-amd64")
+	rel, err = f.client(t, "v2.0.0-rc1", ChannelPrerelease).Check(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rel == nil || rel.Tag != "v2.0.0" {
+		t.Fatalf("同号正式版应胜过 rc，得到 %+v", rel)
+	}
+}
+
 func TestCheckNoRelease(t *testing.T) {
 	f := newFakeGitHub(t)
 	rel, err := f.client(t, "v1.0.0", ChannelRelease).Check(context.Background())

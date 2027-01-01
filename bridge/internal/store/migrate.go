@@ -43,6 +43,34 @@ func (s *Store) migrate(ctx context.Context) error {
 			return fmt.Errorf("添加 token_enc 列失败: %w", err)
 		}
 	}
+
+	// MCP 入口（v2.4）：消息来源与 MCP 回复存放处。老库里的消息全是
+	// Telegram 来的，source 默认值正好对上，不需要回填。
+	if err := s.addColumn(ctx, "messages", "source", `TEXT NOT NULL DEFAULT 'telegram'`); err != nil {
+		return err
+	}
+	if err := s.addColumn(ctx, "jobs", "mcp_reply", `TEXT`); err != nil {
+		return err
+	}
+	if err := s.addColumn(ctx, "jobs", "mcp_reply_at", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
+	return nil
+}
+
+// addColumn 在列不存在时补上。表名和列定义都是代码里写死的常量，不拼用户输入。
+func (s *Store) addColumn(ctx context.Context, table, column, decl string) error {
+	cols, err := s.tableColumns(ctx, table)
+	if err != nil {
+		return err
+	}
+	if cols[column] {
+		return nil
+	}
+	if _, err := s.db.ExecContext(ctx,
+		"ALTER TABLE "+table+" ADD COLUMN "+column+" "+decl); err != nil {
+		return fmt.Errorf("添加 %s.%s 列失败: %w", table, column, err)
+	}
 	return nil
 }
 

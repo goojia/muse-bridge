@@ -110,7 +110,9 @@ type pageData struct {
 	Flash     string
 	FlashKind string
 	Error     string
-	Data      any
+	// CSRF 是表单隐藏字段要带的值，与 mb_csrf cookie 双提交校验。
+	CSRF string
+	Data any
 }
 
 var funcs = template.FuncMap{
@@ -130,6 +132,13 @@ var funcs = template.FuncMap{
 }
 
 func (s *Server) render(w http.ResponseWriter, r *http.Request, page string, d pageData) {
+	if c, err := r.Cookie(csrfCookie); err == nil && c.Value != "" {
+		d.CSRF = c.Value
+	} else if d.Admin {
+		// 升级前登录的会话还没有 CSRF cookie，渲染时补发一枚，
+		// 免得用户被迫重新登录才能提交任何表单。
+		d.CSRF = issueCSRF(w, r)
+	}
 	if d.Flash == "" {
 		d.Flash, d.FlashKind = flashFrom(r)
 	}
@@ -314,6 +323,7 @@ func (s *Server) startSession(w http.ResponseWriter, r *http.Request) error {
 		Secure:   r.TLS != nil,
 		MaxAge:   int(sessionTTL.Seconds()),
 	})
+	issueCSRF(w, r)
 	return nil
 }
 
@@ -350,10 +360,16 @@ func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// 退出也走 CSRF 校验，避免别的站点一键把人登出。
+	if _, err := r.Cookie(sessionCookie); err == nil && !validCSRF(r) {
+		http.Error(w, "CSRF token 校验失败，请刷新页面后重试", http.StatusForbidden)
+		return
+	}
 	if c, err := r.Cookie(sessionCookie); err == nil {
 		s.st.DeleteSession(r.Context(), secret.HashToken(c.Value))
 	}
 	http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
+	http.SetCookie(w, &http.Cookie{Name: csrfCookie, Value: "", Path: "/", MaxAge: -1, HttpOnly: true})
 	http.Redirect(w, r, "/login", http.StatusSeeOther)
 }
 
@@ -630,6 +646,7 @@ type bridgeDetailData struct {
 	// 一旦混进令牌，它就会跟着聊天记录、剪贴板历史一起扩散。
 	// 分成两个按钮，用户想什么时候发、发给谁都能自己控制。
 	Prompt      string
+	MCPURL      string // MCP 入口地址，鉴权用桥令牌
 	Token       string // 当前有效令牌的明文；没有可用令牌时为空
 	TokenLegacy bool   // 有有效令牌，但签发于"存密文"之前，复制不出来
 	JustCreated bool
@@ -687,7 +704,7 @@ func (s *Server) renderBridge(w http.ResponseWriter, r *http.Request, b *store.B
 		Data: bridgeDetailData{
 			Bridge: b, Tokens: tokens, Conversations: convs, DeadJobs: dead,
 			Blocked: blocked,
-			Prompt:  onboardPrompt(base, b.Slug), Token: tokPlain,
+			Prompt:  onboardPrompt(base, b.Slug), MCPURL: base + "/mcp", Token: tokPlain,
 			TokenLegacy: legacy, JustCreated: justCreated,
 		},
 	})
@@ -718,7 +735,7 @@ func onboardPrompt(base, slug string) string {
 
 接口（除 pending-count 外都要带 Bearer 令牌；任务 id 的字段名就是 id，返回都是 JSON，成功时 ok 为 true）：
 - GET {hook} → {"ok":true,"pending":N}，N 是这座桥的待处理消息数；
-- GET /poll?limit=5&lease_seconds=180 → 认领待处理消息，返回 {"ok":true,"lease_id":"...","messages":[...]}。每条消息有 id、lease_id，以及消息文本、发送者、chat_id 等字段；返回空数组表示当前没有可认领的消息，直接结束这一轮；lease_seconds 要够覆盖你的思考时间，默认 180 秒，范围 30–900；
+- GET /poll?limit=5&lease_seconds=180 → 认领待处理消息，返回 {"ok":true,"lease_id":"...","messages":[...]}。每条消息有 id、lease_id、source，以及消息文本、发送者、chat_id 等字段；source 为 mcp 的消息来自 MCP 调用方，回复会直接回给它，处理方式不变；返回空数组表示当前没有可认领的消息，直接结束这一轮；lease_seconds 要够覆盖你的思考时间，默认 180 秒，范围 30–900；
 - POST /reply {"id":1,"lease_id":"...","text":"...","mode":"final"} → 发出回复。mode 只能是 draft 或 final，省略按 final 处理：draft 先占位、后续编辑同一条，适合边想边发；final 是定稿。桥会自动分段、退避重试并 ack，发完不用再调 ack；
 - POST /ack {"ids":[1],"lease_id":"..."} → 不回复，直接完成；
 - POST /fail {"id":1,"lease_id":"...","error":"..."} → 没能完成，让桥稍后重投；超过上限进死信，后台可重放；
@@ -766,10 +783,8 @@ func (s *Server) handleBridgeSettings(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	// 清空名单等于重新认领：说清楚会发生什么，否则下一次陌生人发消息
-	// 就把桥绑走了，人只会觉得莫名其妙。
 	if allowed == "" {
-		setFlash(w, "ok", "已清空允许列表：下一个给机器人发消息的人会被自动绑定")
+		setFlash(w, "ok", "已清空允许列表：现在谁的消息都不会被接收")
 	}
 	http.Redirect(w, r, "/bridges/"+strconv.FormatInt(id, 10), http.StatusSeeOther)
 }

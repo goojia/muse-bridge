@@ -194,9 +194,13 @@ func TestListFindsArchiveFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// 混入一个无关文件，必须被忽略。
-	if err := os.WriteFile(filepath.Join(dir, "readme.txt"), []byte("x"), 0o600); err != nil {
-		t.Fatal(err)
+	// 混入无关文件，必须被忽略。x.gz 这类比 ".jsonl.gz" 还短的名字
+	// 以前会让 List 切片越界 panic；a.jsonl.gz 后缀对但日期不对，
+	// 2026-11-22.gz 是普通 gzip、不是归档格式，也都不该被认出来。
+	for _, name := range []string{"readme.txt", "x.gz", "a.jsonl.gz", "2026-11-22.gz"} {
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
 	}
 
 	files, err := List(dir)

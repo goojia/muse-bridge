@@ -77,7 +77,7 @@ func (f *fixture) adminForm(t *testing.T, path, form string) *httptest.ResponseR
 	t.Helper()
 	req := httptest.NewRequest("POST", path, strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	return w
@@ -87,7 +87,7 @@ func (f *fixture) adminForm(t *testing.T, path, form string) *httptest.ResponseR
 func (f *fixture) adminGet(t *testing.T, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("GET", path, nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	return w
@@ -101,7 +101,7 @@ func (f *fixture) adminGet(t *testing.T, path string) *httptest.ResponseRecorder
 func (f *fixture) followFlash(t *testing.T, prev *httptest.ResponseRecorder, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	req := httptest.NewRequest("GET", path, nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	for _, c := range prev.Result().Cookies() {
 		req.AddCookie(c)
 	}

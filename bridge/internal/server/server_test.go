@@ -97,6 +97,8 @@ type fixture struct {
 	admin  http.Handler
 	token  string
 	bridge *store.Bridge
+	// csrf 是最近一次登录下发的 CSRF token，addAdminCookies 用它拼请求头。
+	csrf string
 }
 
 func newFixture(t *testing.T) *fixture {
@@ -184,13 +186,35 @@ func (f *fixture) adminCookie(t *testing.T) *http.Cookie {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
+	var session *http.Cookie
 	for _, c := range w.Result().Cookies() {
-		if c.Name == "mb_admin" {
-			return c
+		switch c.Name {
+		case "mb_admin":
+			session = c
+		case "mb_csrf":
+			f.csrf = c.Value
 		}
 	}
-	t.Fatal("登录未下发会话 cookie")
-	return nil
+	if session == nil {
+		t.Fatal("登录未下发会话 cookie")
+	}
+	if f.csrf == "" {
+		t.Fatal("登录未下发 CSRF cookie")
+	}
+	return session
+}
+
+// addAdminCookies 给请求带上会话 cookie 与 CSRF token，模拟浏览器提交后台表单。
+func (f *fixture) addAdminCookies(t *testing.T, req *http.Request) {
+	t.Helper()
+	f.attachAdmin(req, f.adminCookie(t))
+}
+
+// attachAdmin 用已有会话 cookie 拼请求（不重新登录，改名/改密场景要用）。
+func (f *fixture) attachAdmin(req *http.Request, session *http.Cookie) {
+	req.AddCookie(session)
+	req.AddCookie(&http.Cookie{Name: "mb_csrf", Value: f.csrf})
+	req.Header.Set("X-CSRF-Token", f.csrf)
 }
 
 func (f *fixture) auth() map[string]string {
@@ -328,7 +352,7 @@ func TestPendingCountScopedBySlug(t *testing.T) {
 	other := &store.Bridge{
 		Slug: "other", Name: "第二座", BotTokenEnc: f.bridge.BotTokenEnc,
 		BotID: 43, BotUsername: "otherbot",
-		WebhookSecret: "hook-secret-2", Mode: "webhook", Status: "active",
+		WebhookSecret: "hook-secret-2", AllowedUserIDs: "999", Mode: "webhook", Status: "active",
 		CreatedAt: now, UpdatedAt: now,
 	}
 	if _, err := f.st.CreateBridge(t.Context(), other); err != nil {
@@ -794,7 +818,7 @@ func TestLoginRateLimitByIPNotPort(t *testing.T) {
 func TestDeleteConfirmPageRenders(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/bridges/1/delete", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	if w.Code != 200 {
@@ -934,7 +958,7 @@ func TestWebhookDropsUnknownSender(t *testing.T) {
 
 	// 后台要能看见"有人被挡了"和对方的 ID，否则填错 ID 时毫无线索。
 	req := httptest.NewRequest("GET", "/bridges/1", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	rec := httptest.NewRecorder()
 	f.public.ServeHTTP(rec, req)
 	body := rec.Body.String()
@@ -943,8 +967,10 @@ func TestWebhookDropsUnknownSender(t *testing.T) {
 	}
 }
 
-// 空名单 = 等待认领：第一个发消息的人被自动绑定，之后就只认这个人。
-func TestEmptyAllowListBindsFirstSender(t *testing.T) {
+// 空名单 = 谁都不收：第一个发消息的人也不会被自动绑定，
+// 否则知道机器人用户名的陌生人抢先发一条就能把桥认领走。
+// 名单只能由管理员在后台填；被挡下的发送者 ID 会出现在详情页。
+func TestEmptyAllowListRejectsEveryone(t *testing.T) {
 	f := newFixture(t)
 	if err := f.st.UpdateBridgeSettings(t.Context(), f.bridge.ID, f.bridge.Name, "", f.bridge.Mode, time.Now().Unix()); err != nil {
 		t.Fatal(err)
@@ -952,39 +978,32 @@ func TestEmptyAllowListBindsFirstSender(t *testing.T) {
 
 	w := f.do(t, "POST", "/tg/demo", sampleUpdate,
 		map[string]string{"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
-	if w.Code != 200 || !strings.Contains(w.Body.String(), `"queued":true`) {
-		t.Fatalf("首个发送者应被接受，实际 %d %s", w.Code, w.Body)
+	if w.Code != 200 || !strings.Contains(w.Body.String(), `"reason":"no_allowed_users"`) {
+		t.Fatalf("空名单应拒绝并说明原因，实际 %d %s", w.Code, w.Body)
 	}
 	b, err := f.st.GetBridgeByID(t.Context(), f.bridge.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if b.AllowedUserIDs != "999" {
-		t.Fatalf("应绑定首个发送者 999，实际 %q", b.AllowedUserIDs)
+	if b.AllowedUserIDs != "" {
+		t.Fatalf("不该自动绑定任何人，实际 %q", b.AllowedUserIDs)
+	}
+	if convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10); len(convs) != 0 {
+		t.Fatalf("被拒消息不该建会话，实际 %d 个", len(convs))
 	}
 
-	// 绑定完成后，换个人来就不行了，而且不入库。
-	const other = `{
-  "update_id": 2002,
-  "message": {
-    "message_id": 9,
-    "from": {"id": 1000, "is_bot": false, "first_name": "别人"},
-    "chat": {"id": 1000, "type": "private"},
-    "date": 1763700000,
-    "text": "我也要用"
-  }
-}`
-	w = f.do(t, "POST", "/tg/demo", other,
-		map[string]string{"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
-	if !strings.Contains(w.Body.String(), `"reason":"user_not_allowed"`) {
-		t.Fatalf("绑定后的其他人应被拒，实际 %s", w.Body)
+	// 管理员把 ID 填进去之后，同一条消息就能正常排队。
+	if err := f.st.UpdateBridgeSettings(t.Context(), f.bridge.ID, f.bridge.Name, "999", f.bridge.Mode, time.Now().Unix()); err != nil {
+		t.Fatal(err)
 	}
-	if convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10); len(convs) != 1 {
-		t.Fatalf("只应有首个发送者的会话，实际 %d 个", len(convs))
+	w = f.do(t, "POST", "/tg/demo", sampleUpdate,
+		map[string]string{"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
+	if !strings.Contains(w.Body.String(), `"queued":true`) {
+		t.Fatalf("填好名单后应排队，实际 %s", w.Body)
 	}
 }
 
-// 群里的非 @ 闲聊不能用来认领桥：否则谁先在群里说句话，桥就归谁了。
+// 群里的非 @ 闲聊不入库：陌生人的闲聊不该被长期存下来。
 func TestEmptyAllowListIgnoresGroupChatter(t *testing.T) {
 	f := newFixture(t)
 	if err := f.st.UpdateBridgeSettings(t.Context(), f.bridge.ID, f.bridge.Name, "", f.bridge.Mode, time.Now().Unix()); err != nil {
@@ -1020,7 +1039,7 @@ func TestTokenCopyableAnyTime(t *testing.T) {
 	f := newFixture(t)
 	for i := 0; i < 3; i++ {
 		req := httptest.NewRequest("GET", "/bridges/1", nil)
-		req.AddCookie(f.adminCookie(t))
+		f.addAdminCookies(t, req)
 		w := httptest.NewRecorder()
 		f.public.ServeHTTP(w, req)
 		body := w.Body.String()
@@ -1037,7 +1056,7 @@ func TestTokenCopyableAnyTime(t *testing.T) {
 func TestOnboardPromptHasURLAndNoToken(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/bridges/1", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 
@@ -1094,7 +1113,7 @@ func TestOnboardPromptHasURLAndNoToken(t *testing.T) {
 func TestRotateTokenReplacesOld(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("POST", "/bridges/1/tokens/rotate", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	if w.Code != http.StatusSeeOther {
@@ -1139,7 +1158,7 @@ func TestRotateTokenReplacesOld(t *testing.T) {
 func TestBridgeDetailLayout(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/bridges/1", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	body := w.Body.String()
@@ -1169,7 +1188,7 @@ func TestBridgeDetailLayout(t *testing.T) {
 func TestDashboardBridgeListOnlyNames(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	body := w.Body.String()
@@ -1211,7 +1230,7 @@ func TestCreateBridgeRedirectsToDetail(t *testing.T) {
 	form := "name=新桥&bot_token=123:AA-new&allowed_user_ids=&mode=webhook"
 	req := httptest.NewRequest("POST", "/bridges", strings.NewReader(form))
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 
@@ -1224,7 +1243,7 @@ func TestCreateBridgeRedirectsToDetail(t *testing.T) {
 	}
 
 	req2 := httptest.NewRequest("GET", loc, nil)
-	req2.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req2)
 	w2 := httptest.NewRecorder()
 	f.public.ServeHTTP(w2, req2)
 	body := w2.Body.String()
@@ -1293,7 +1312,7 @@ func TestNoFooterAndFoldedPrompt(t *testing.T) {
 func TestNewBridgeFormHasNoSlugField(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/bridges/new", nil)
-	req.AddCookie(f.adminCookie(t))
+	f.addAdminCookies(t, req)
 	w := httptest.NewRecorder()
 	f.public.ServeHTTP(w, req)
 	body := w.Body.String()
@@ -1315,7 +1334,7 @@ func TestAccountChangeUsernameAndPassword(t *testing.T) {
 	post := func(form string) *httptest.ResponseRecorder {
 		req := httptest.NewRequest("POST", "/account", strings.NewReader(form))
 		req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-		req.AddCookie(cookie)
+		f.attachAdmin(req, cookie)
 		w := httptest.NewRecorder()
 		f.public.ServeHTTP(w, req)
 		return w

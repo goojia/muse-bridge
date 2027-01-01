@@ -124,6 +124,40 @@ func TestWebDAVDoesNotDoublePrefix(t *testing.T) {
 	}
 }
 
+// key 含中文和空格时只能编码一次。
+//
+// 以前把 escapePath 的结果塞进 url.URL.Path 又清空 RawPath，
+// String() 会把 %XX 再编成 %25XX，文件传到字面量 "%E5%A4%87..." 的
+// 名字下：上传显示成功，用户在网盘里却找不到预期文件。
+func TestWebDAVKeyEncodedOnce(t *testing.T) {
+	var gotEscaped, gotURI string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotEscaped = r.URL.EscapedPath()
+		gotURI = r.RequestURI
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer srv.Close()
+
+	target, err := NewWebDAV(WebDAVConfig{URL: srv.URL + "/bridge"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	local := filepath.Join(dir, "2026-11-22.jsonl.gz")
+	os.WriteFile(local, []byte("x"), 0o600)
+
+	if err := target.Put(context.Background(), "备份 前缀/2026-11-22.jsonl.gz", local); err != nil {
+		t.Fatal(err)
+	}
+	want := "/bridge/%E5%A4%87%E4%BB%BD%20%E5%89%8D%E7%BC%80/2026-11-22.jsonl.gz"
+	if gotEscaped != want {
+		t.Fatalf("请求路径应只编码一次\n得到 %s\n期望 %s", gotEscaped, want)
+	}
+	if strings.Contains(gotURI, "%25") {
+		t.Fatalf("RequestURI 出现双重编码: %s", gotURI)
+	}
+}
+
 // 201 / 200 / 204 都算上传成功，各家网盘返回不一样。
 func TestWebDAVPutAcceptsStatuses(t *testing.T) {
 	for _, status := range []int{200, 201, 204} {

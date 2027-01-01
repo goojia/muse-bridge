@@ -27,6 +27,7 @@ type Inbound struct {
 	ChatType       string
 	ChatTitle      string
 	Direction      string // 固定 in
+	Source         string // telegram（默认）或 mcp
 	TgMessageID    int64
 	ReplyToTgID    int64
 	SenderID       int64
@@ -50,7 +51,10 @@ type Inbound struct {
 // 幂等：同一座桥的同一个 update_id 只会入队一次，靠部分唯一索引兜底，
 // 而不是 v1 的 INSERT OR IGNORE——后者会把 NOT NULL 失败也一并吞掉，
 // 表现为"消息被当成重复而静默丢失"。
-func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (messageID int64, created bool, err error) {
+func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (messageID, jobID int64, created bool, err error) {
+	if in.Source == "" {
+		in.Source = "telegram"
+	}
 	err = s.Tx(ctx, func(tx *sql.Tx) error {
 		var convID int64
 		err := tx.QueryRowContext(ctx,
@@ -67,13 +71,13 @@ func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (mess
 		}
 
 		err = tx.QueryRowContext(ctx,
-			`INSERT INTO messages (bridge_id, conversation_id, direction, tg_message_id, reply_to_tg_id,
+			`INSERT INTO messages (bridge_id, conversation_id, direction, source, tg_message_id, reply_to_tg_id,
 			                       sender_id, sender_name, sender_username, text, content_kind, content_hint,
 			                       media_json, update_id, is_mention, is_reply_to_bot, needs_reply,
 			                       reply_reason, raw_json, created_at)
-			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 			 RETURNING id`,
-			in.BridgeID, convID, "in", in.TgMessageID, nullInt(in.ReplyToTgID),
+			in.BridgeID, convID, "in", in.Source, in.TgMessageID, nullInt(in.ReplyToTgID),
 			nullInt(in.SenderID), in.SenderName, in.SenderUsername, in.Text, in.ContentKind, in.ContentHint,
 			nullStr(in.MediaJSON), nullInt(in.UpdateID), boolInt(in.IsMention), boolInt(in.IsReplyToBot),
 			boolInt(in.NeedsReply), in.ReplyReason, nullStr(in.RawJSON), in.CreatedAt).Scan(&messageID)
@@ -81,37 +85,60 @@ func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (mess
 			if isUniqueViolation(err) {
 				// 重复投递：返回已存在的那条，调用方按"未新建"处理。
 				created = false
-				return tx.QueryRowContext(ctx,
+				if err := tx.QueryRowContext(ctx,
 					`SELECT id FROM messages WHERE bridge_id=? AND update_id=?`,
-					in.BridgeID, in.UpdateID).Scan(&messageID)
+					in.BridgeID, in.UpdateID).Scan(&messageID); err != nil {
+					return err
+				}
+				// 重复投递也要把已存在的 job id 带回去，调用方等回复靠它。
+				err := tx.QueryRowContext(ctx,
+					`SELECT id FROM jobs WHERE message_id=?`, messageID).Scan(&jobID)
+				if errors.Is(err, sql.ErrNoRows) {
+					return nil
+				}
+				return err
 			}
 			return err
 		}
 		created = true
 
 		if in.NeedsReply {
-			if _, err := tx.ExecContext(ctx,
+			if err := tx.QueryRowContext(ctx,
 				`INSERT INTO jobs (message_id, bridge_id, status, created_at, updated_at)
 				 VALUES (?,?,'pending',?,?)
-				 ON CONFLICT(message_id) DO NOTHING`,
-				messageID, in.BridgeID, now, now); err != nil {
+				 ON CONFLICT(message_id) DO UPDATE SET message_id=excluded.message_id
+				 RETURNING id`,
+				messageID, in.BridgeID, now, now).Scan(&jobID); err != nil {
 				return err
 			}
 		}
 		return nil
 	})
-	return messageID, created, err
+	return messageID, jobID, created, err
 }
 
-// InsertOutbound 记录一条桥发出的消息。
+// InsertOutbound 记录一条桥发出的消息。source 为 telegram 或 mcp。
 func (s *Store) InsertOutbound(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
 	text, kind, partsJSON string, idempotencyKey string, now int64) (int64, error) {
+	return s.insertOutbound(ctx, bridgeID, convID, tgMessageID, replyTo,
+		text, kind, partsJSON, idempotencyKey, "telegram", "bot", now)
+}
+
+// InsertOutboundMCP 记录一条回给 MCP 调用方的消息（不经 Telegram）。
+func (s *Store) InsertOutboundMCP(ctx context.Context, bridgeID, convID int64,
+	text string, now int64) (int64, error) {
+	return s.insertOutbound(ctx, bridgeID, convID, 0, 0,
+		text, "text", "", "", "mcp", "muse", now)
+}
+
+func (s *Store) insertOutbound(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	text, kind, partsJSON, idempotencyKey, source, senderName string, now int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
-		`INSERT INTO messages (bridge_id, conversation_id, direction, tg_message_id, reply_to_tg_id,
+		`INSERT INTO messages (bridge_id, conversation_id, direction, source, tg_message_id, reply_to_tg_id,
 		                       sender_name, text, content_kind, tg_parts, idempotency_key, created_at)
-		 VALUES (?,?,'out',?,?,?,?,?,?,?,?)`,
-		bridgeID, convID, nullInt(tgMessageID), nullInt(replyTo),
-		"bot", text, kind, nullStr(partsJSON), nullStr(idempotencyKey), now)
+		 VALUES (?,?,'out',?,?,?,?,?,?,?,?,?)`,
+		bridgeID, convID, source, nullInt(tgMessageID), nullInt(replyTo),
+		senderName, text, kind, nullStr(partsJSON), nullStr(idempotencyKey), now)
 	if err != nil {
 		return 0, err
 	}

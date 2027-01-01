@@ -461,8 +461,22 @@ func (s *Service) uploadPending(ctx context.Context, cfg Config) []string {
 		path := filepath.Join(s.dir, archive.FileName(day))
 		if _, err := os.Stat(path); err != nil {
 			// 文件不在了（被手动删了）：重新归档一次。
+			// 但那天的本地消息已被清理时绝不能重归档：库里只剩残缺数据，
+			// 生成的文件一旦传上去就会覆盖远端那份完整的备份。
+			if purged, perr := s.dayPurged(ctx, day); perr == nil && purged {
+				_ = s.ar.MarkUploadFailed(ctx, day,
+					"本地归档文件缺失且该日记录已清理，拒绝重新归档以免覆盖远端完整备份")
+				failed++
+				continue
+			}
 			if err := s.archiveDay(ctx, day); err != nil {
 				_ = s.ar.MarkUploadFailed(ctx, day, "本地归档文件缺失且重新归档失败: "+err.Error())
+				failed++
+				continue
+			}
+			if _, err := os.Stat(path); err != nil {
+				// 重归档后仍没有文件（那天其实没有消息），别拿不存在的路径去 Put。
+				_ = s.ar.MarkUploadFailed(ctx, day, "本地归档文件缺失且重新归档后仍无文件（那天可能没有消息）")
 				failed++
 				continue
 			}
@@ -533,8 +547,24 @@ func (s *Service) purge(ctx context.Context, cfg Config, now time.Time) error {
 // Backfill 手动触发：归档所有还没归档的日子并立即上传。
 func (s *Service) Backfill(ctx context.Context) error { return s.RunOnce(ctx) }
 
+// dayPurged 判断某天的本地消息是否已被清理（purged_at>0）。
+func (s *Service) dayPurged(ctx context.Context, day string) (bool, error) {
+	st, err := s.ar.GetArchiveState(ctx, day)
+	if err != nil {
+		return false, err
+	}
+	return st != nil && st.PurgedAt > 0, nil
+}
+
 // UploadDay 手动上传某一天（补传）。
 func (s *Service) UploadDay(ctx context.Context, day string) error {
+	// 与 RunOnce 共用同一把互斥：归档文件先写固定名的 .tmp 再 rename，
+	// 并发补传和定时轮次撞上会互相写坏同一天的临时文件。
+	if !s.acquire() {
+		return errors.New("已有备份任务在执行")
+	}
+	defer s.release()
+
 	cfg, err := s.LoadConfig(ctx)
 	if err != nil {
 		return err
@@ -542,12 +572,26 @@ func (s *Service) UploadDay(ctx context.Context, day string) error {
 	if !cfg.Enabled {
 		return errors.New("还没有启用在线备份")
 	}
-	if err := s.archiveDay(ctx, day); err != nil {
+	path := filepath.Join(s.dir, archive.FileName(day))
+	purged, err := s.dayPurged(ctx, day)
+	if err != nil {
 		return err
 	}
-	path := filepath.Join(s.dir, archive.FileName(day))
-	if _, err := os.Stat(path); err != nil {
-		return fmt.Errorf("%s 没有可上传的归档文件（那天可能没有消息）", day)
+	if purged {
+		// 本地消息已清理，绝不能重新归档：库里只剩残缺数据，
+		// 生成的文件传上去会覆盖远端那份完整的备份。
+		// 现成的归档文件还在的话可以直接传它（那是清理前生成的完整文件）。
+		if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("%s 的本地消息已清理且归档文件不存在，拒绝重新归档上传："+
+				"重归档只会得到残缺文件并覆盖远端完整备份", day)
+		}
+	} else {
+		if err := s.archiveDay(ctx, day); err != nil {
+			return err
+		}
+		if _, err := os.Stat(path); err != nil {
+			return fmt.Errorf("%s 没有可上传的归档文件（那天可能没有消息）", day)
+		}
 	}
 	target, err := newTarget(cfg)
 	if err != nil {

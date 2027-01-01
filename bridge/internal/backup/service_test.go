@@ -599,3 +599,106 @@ func (f *flakyTarget) Put(ctx context.Context, key, path string) error {
 }
 func (f *flakyTarget) Delete(ctx context.Context, key string) error { return f.inner.Delete(ctx, key) }
 func (f *flakyTarget) Ping(ctx context.Context) error               { return f.inner.Ping(ctx) }
+
+// 已清理的日子不能重新归档补传：库里只剩残缺数据，
+// 生成的文件传上去会覆盖远端那份完整的备份。
+func TestUploadDayRefusesPurgedDayWithoutFile(t *testing.T) {
+	svc, st, ar, target, db := newFixture(t)
+	ctx := context.Background()
+	_ = st.SetSettings(ctx, map[string]string{
+		KeyEnabled: "1", KeyType: TypeS3, KeyS3Bucket: "b",
+	}, 0)
+
+	day := time.Now().AddDate(0, 0, -40)
+	dayStr := day.Format("2006-01-02")
+	// 清理后库里又冒出一条同日消息（迟到消息）：重归档只会得到这一条的残缺文件。
+	addMsg(t, db, 1, day, "迟到的消息")
+	ar.states[dayStr] = &ArchiveState{Day: dayStr, ArchivedAt: 1, UploadedAt: 1, PurgedAt: 2}
+
+	err := svc.UploadDay(ctx, dayStr)
+	if err == nil || !strings.Contains(err.Error(), "已清理") {
+		t.Fatalf("已清理且无归档文件时应拒绝补传，得到 %v", err)
+	}
+	if n := len(target.uploadedKeys()); n != 0 {
+		t.Fatalf("不应上传任何文件，却上传了 %v", target.uploadedKeys())
+	}
+	// 本地也不该生成残缺归档文件。
+	if _, err := os.Stat(filepath.Join(svc.Dir(), dayStr+".jsonl.gz")); !os.IsNotExist(err) {
+		t.Fatalf("不应生成残缺归档文件，stat err=%v", err)
+	}
+}
+
+// 已清理但完整归档文件还在时，可以直接传现有文件（不重新归档）。
+func TestUploadDayPurgedDayUploadsExistingFile(t *testing.T) {
+	svc, st, ar, target, _ := newFixture(t)
+	ctx := context.Background()
+	_ = st.SetSettings(ctx, map[string]string{
+		KeyEnabled: "1", KeyType: TypeS3, KeyS3Bucket: "b",
+	}, 0)
+
+	dayStr := "2026-11-20"
+	ar.states[dayStr] = &ArchiveState{Day: dayStr, ArchivedAt: 1, UploadedAt: 1, PurgedAt: 2}
+	if err := os.WriteFile(filepath.Join(svc.Dir(), dayStr+".jsonl.gz"),
+		[]byte("complete-archive"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := svc.UploadDay(ctx, dayStr); err != nil {
+		t.Fatalf("有完整归档文件时补传应成功: %v", err)
+	}
+	if keys := target.uploadedKeys(); len(keys) != 1 || keys[0] != dayStr+".jsonl.gz" {
+		t.Fatalf("应上传现有归档文件，得到 %v", keys)
+	}
+}
+
+// UploadDay 与 RunOnce 共用互斥，避免并发写同一天的 .tmp。
+func TestUploadDayRespectsMutex(t *testing.T) {
+	svc, st, _, _, _ := newFixture(t)
+	ctx := context.Background()
+	_ = st.SetSettings(ctx, map[string]string{
+		KeyEnabled: "1", KeyType: TypeS3, KeyS3Bucket: "b",
+	}, 0)
+
+	if !svc.acquire() {
+		t.Fatal("应能先占住互斥")
+	}
+	defer svc.release()
+	err := svc.UploadDay(ctx, "2026-11-20")
+	if err == nil || !strings.Contains(err.Error(), "已有备份任务在执行") {
+		t.Fatalf("互斥被占时 UploadDay 应报错，得到 %v", err)
+	}
+}
+
+// uploadPending 遇到"文件缺失且已清理"时同样不能重新归档覆盖远端。
+func TestUploadPendingSkipsPurgedDayWithMissingFile(t *testing.T) {
+	svc, st, ar, target, db := newFixture(t)
+	ctx := context.Background()
+	_ = st.SetSettings(ctx, map[string]string{
+		KeyEnabled: "1", KeyType: TypeS3, KeyS3Bucket: "b",
+	}, 0)
+
+	day := time.Now().AddDate(0, 0, -40)
+	dayStr := day.Format("2006-01-02")
+	addMsg(t, db, 1, day, "迟到的消息")
+	// 已归档、未上传（PendingUploads 会选中）、已清理、且本地文件不存在。
+	ar.states[dayStr] = &ArchiveState{Day: dayStr, ArchivedAt: 1, PurgedAt: 2}
+
+	cfg, err := svc.LoadConfig(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	problems := svc.uploadPending(ctx, cfg)
+	if len(problems) == 0 {
+		t.Fatal("应报告该天上传失败，而不是悄悄重归档上传")
+	}
+	if n := len(target.uploadedKeys()); n != 0 {
+		t.Fatalf("不应上传残缺文件，却上传了 %v", target.uploadedKeys())
+	}
+	state, _ := ar.GetArchiveState(ctx, dayStr)
+	if state == nil || !strings.Contains(state.UploadError, "已清理") {
+		t.Fatalf("应记录已清理的失败原因，得到 %+v", state)
+	}
+	if _, err := os.Stat(filepath.Join(svc.Dir(), dayStr+".jsonl.gz")); !os.IsNotExist(err) {
+		t.Fatalf("不应生成残缺归档文件，stat err=%v", err)
+	}
+}

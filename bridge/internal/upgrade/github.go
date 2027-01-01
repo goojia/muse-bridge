@@ -132,6 +132,12 @@ func AssetName(goos, goarch string) string {
 //
 // 返回 (nil, nil) 表示"没有找到适合当前平台的发布"，不是错误：
 // 仓库还没发过版、或者这个平台没出包，都属于正常情况，页面上提示即可。
+//
+// 选版按版本号大小，不按 API 返回顺序：API 是按创建时间倒序的，
+// 若 v2.0.0 发出之后又给旧分支补发了 v1.9.1 热修，排在最前面的是
+// v1.9.1，照顺序选就会把人"升级"到旧版本。所以要把满足条件的
+// Release 全看一遍，选 semver 最高的一个；tag 解析不出版本号的
+// 直接跳过，不能让它挡住后面真正的发布。
 func (c *Client) Check(ctx context.Context) (*Release, error) {
 	if c.opt.GOOS == "windows" {
 		// Windows 上无法用 exec 自替换重启，也没人这么部署；直接不支持，
@@ -143,12 +149,18 @@ func (c *Client) Check(ctx context.Context) (*Release, error) {
 		return nil, err
 	}
 	want := c.AssetName()
+	var best *Release
+	var bestVer Semver
 	for _, rel := range list {
 		if rel.Draft {
 			continue
 		}
 		if rel.Prerelease && c.opt.Channel != ChannelPrerelease {
 			continue
+		}
+		ver, ok := ParseSemver(rel.TagName)
+		if !ok {
+			continue // tag 不是版本号（比如 nightly），不参与选版
 		}
 		var assetURL string
 		var assetSize int64
@@ -164,12 +176,17 @@ func (c *Client) Check(ctx context.Context) (*Release, error) {
 		if assetURL == "" {
 			continue // 这一版没为当前平台出包，看下一版
 		}
+		// 只在严格更高时替换：同版本号出现两次时保留 API 顺序靠前的
+		// （创建时间更新的那次发布）。
+		if best != nil && Compare(ver, bestVer) <= 0 {
+			continue
+		}
 		pub, _ := time.Parse(time.RFC3339, rel.PublishedAt)
 		name := rel.Name
 		if name == "" {
 			name = rel.TagName
 		}
-		return &Release{
+		best = &Release{
 			Tag:         rel.TagName,
 			Name:        name,
 			Notes:       rel.Body,
@@ -179,9 +196,10 @@ func (c *Client) Check(ctx context.Context) (*Release, error) {
 			AssetName:   want,
 			ChecksumURL: checksumURL,
 			Size:        assetSize,
-		}, nil
+		}
+		bestVer = ver
 	}
-	return nil, nil
+	return best, nil
 }
 
 func (c *Client) listReleases(ctx context.Context) ([]GitHubRelease, error) {

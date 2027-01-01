@@ -25,7 +25,7 @@
 <div class="card">
   <div class="row" style="justify-content:space-between;margin-bottom:12px">
     <h2 style="margin:0">执行</h2>
-    <form method="post" action="/backup/run" style="margin:0">
+    <form method="post" action="/backup/run" style="margin:0"><input type="hidden" name="csrf_token" value="{{$.CSRF}}">
       <button class="btn primary" {{if .Running}}disabled{{end}}>立即归档并上传</button>
     </form>
   </div>
@@ -67,7 +67,7 @@
         <td>{{if .PurgedAt}}<span class="pill mute">已清理</span>{{else if .HasMessages}}<span class="pill ok">在库</span>{{else}}-{{end}}</td>
         <td>
           {{if and .FileExists (not .UploadedAt)}}
-          <form method="post" action="/backup/upload/{{.Day}}" style="margin:0">
+          <form method="post" action="/backup/upload/{{.Day}}" style="margin:0"><input type="hidden" name="csrf_token" value="{{$.CSRF}}">
             <button class="btn">上传</button>
           </form>
           {{end}}
@@ -82,7 +82,7 @@
   {{end}}
 </div>
 
-<form class="card" method="post" action="/backup/save">
+<form class="card" method="post" action="/backup/save"><input type="hidden" name="csrf_token" value="{{$.CSRF}}">
   <h2>备份目标</h2>
   <p class="sub" style="margin:0 0 4px">选一个目标填。凭据留空表示不修改已保存的值。</p>
 
