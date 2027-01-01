@@ -186,6 +186,7 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode}`，默认自动 ack |
 | GET | `/media/{消息id}` | 下载消息所带媒体本体（图片/视频/文件），首次从 Telegram 拉取并缓存 |
 | POST | `/reply-media` | multipart 上传发送媒体：`file` + `id`/`lease_id`（回复）或 `chat_id`（主动发），可选 `caption`、`kind` |
+| POST | `/upload` | multipart 先传文件，返回一次性 `upload_id`（24 小时有效），供 MCP `send_message` 引用 |
 
 `/poll` 返回的每条消息都带自己的 `lease_id`，避免两批消息混在一起时 ack 用错租约。
 
@@ -223,6 +224,22 @@ Telegram 机器人下载上限 20MB，超过的 `downloadable` 为 false，只�
 回复 MCP 来源的任务时同样用这个接口，文件不经 Telegram，图片/音频内联回给 MCP 调用方，
 视频和文件给下载路径。
 
+**MCP 附件三种给法**（`media` 里三选一）：MCP 协议内带二进制只能 base64，
+但不必用它——
+
+- `media.url`：给一个 http/https 地址，桥代为下载。只允许公网地址
+  （私网/回环/云元数据地址一律拒绝，防 SSRF），最大 50MB；
+- `media.upload_id`：先用普通 HTTP 把文件传上来再引用，适合本地文件：
+
+  ```bash
+  curl -X POST https://<域名>/upload -H "Authorization: Bearer <桥令牌>" -F file=@photo.png
+  # → {"ok":true,"upload_id":"up_...","kind":"photo",...}
+  # 然后 MCP send_message 的 media 里带 {"upload_id":"up_..."}
+  ```
+
+  upload_id 一次性、24 小时内有效，只属于上传它的那座桥；
+- `media.data`：base64，适合小文件或客户端只能内联时。
+
 **清理**：媒体文件跟随消息的保留策略，归档清理删消息时一并删本地媒体文件。
 
 ## MCP 入口
@@ -235,7 +252,7 @@ Telegram 机器人下载上限 20MB，超过的 `downloadable` 为 false，只�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `send_message` | `text`，`wait_seconds`（默认 120，最大 600），`media`（可选，base64 附件） | 消息进同一条租约队列，阻塞等 Muse 回复后直接返回；超时返回 `job_id` |
+| `send_message` | `text`，`wait_seconds`（默认 120，最大 600），`media`（可选附件） | 消息进同一条租约队列，阻塞等 Muse 回复后直接返回；超时返回 `job_id` |
 | `get_reply` | `job_id`，`wait_seconds`（默认 0） | 按 `job_id` 查状态/回复，可继续阻塞等 |
 
 ```bash

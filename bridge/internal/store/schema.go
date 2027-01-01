@@ -153,4 +153,16 @@ CREATE TABLE IF NOT EXISTS settings (
   value      TEXT NOT NULL DEFAULT '',
   updated_at INTEGER NOT NULL
 );
+
+-- 先上传后引用的媒体：POST /upload 把文件落盘并登记，
+-- MCP send_message 用 upload_id 引用，不必把文件塞成 base64。
+-- 用过即删（used_at 置位后不再可用），没用上的 24 小时后清理。
+CREATE TABLE IF NOT EXISTS media_uploads (
+  id         TEXT PRIMARY KEY,
+  bridge_id  INTEGER NOT NULL REFERENCES bridges(id),
+  media_json TEXT NOT NULL,
+  created_at INTEGER NOT NULL,
+  used_at    INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_media_uploads_created ON media_uploads(created_at);
 `

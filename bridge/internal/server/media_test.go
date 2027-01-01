@@ -281,3 +281,68 @@ func TestMCPMediaRoundTrip(t *testing.T) {
 		t.Fatal("MCP 调用没等到回复")
 	}
 }
+
+// 先 /upload 传文件拿 upload_id，MCP 里引用，不用 base64；用过即失效。
+func TestMCPMediaUploadID(t *testing.T) {
+	f := newFixture(t)
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	part, _ := mw.CreateFormFile("file", "photo.png")
+	_, _ = part.Write([]byte("uploaded-bytes"))
+	_ = mw.Close()
+	req := httptest.NewRequest("POST", "/upload", &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Authorization", "Bearer "+f.token)
+	w := httptest.NewRecorder()
+	f.public.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("upload 应成功: %d %s", w.Code, w.Body)
+	}
+	var up struct {
+		UploadID string `json:"upload_id"`
+		Kind     string `json:"kind"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &up)
+	if up.UploadID == "" || up.Kind != "photo" {
+		t.Fatalf("upload 返回不对: %s", w.Body)
+	}
+
+	// MCP 引用 upload_id 发消息（wait 0 只入队），poll 应带媒体且可下载。
+	_, out := f.mcpCall(t, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"看上传的图","wait_seconds":0,"media":{"upload_id":%q}}}}`, up.UploadID))
+	res := rpcResult(t, out)
+	if res["isError"] == true {
+		t.Fatalf("upload_id 发送不应报错: %v", res)
+	}
+	_, _, msg := f.pollOne(t)
+	media := msg["media"].(map[string]any)
+	dl := f.do(t, "GET", media["download_path"].(string), "", f.auth())
+	if dl.Body.String() != "uploaded-bytes" {
+		t.Fatalf("上传媒体内容不对: %q", dl.Body)
+	}
+
+	// 同一个 upload_id 不能用第二次。
+	_, out = f.mcpCall(t, fmt.Sprintf(
+		`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"再用一次","wait_seconds":0,"media":{"upload_id":%q}}}}`, up.UploadID))
+	if out["error"] == nil {
+		t.Fatalf("upload_id 重用应报错: %v", out)
+	}
+}
+
+// media.url 指向内网地址必须被拒（SSRF）。
+func TestMCPMediaURLBlocksPrivate(t *testing.T) {
+	f := newFixture(t)
+	for _, u := range []string{
+		"http://127.0.0.1:8080/secret",
+		"http://169.254.169.254/latest/meta-data/",
+		"http://10.0.0.1/x.png",
+		"file:///etc/passwd",
+	} {
+		_, out := f.mcpCall(t, fmt.Sprintf(
+			`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"send_message","arguments":{"text":"x","wait_seconds":0,"media":{"url":%q}}}}`, u))
+		if out["error"] == nil {
+			t.Fatalf("url %s 应被拒绝: %v", u, out)
+		}
+	}
+}

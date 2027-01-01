@@ -1,6 +1,8 @@
 package server
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -236,4 +238,54 @@ func (s *Server) handleReplyMedia(w http.ResponseWriter, r *http.Request) {
 		"ok": true, "source": res.Source, "tg_message_id": res.TgMessageID,
 		"parts": res.Parts, "sent_ids": res.SentIDs,
 	})
+}
+
+// handleUpload 是 POST /upload（multipart）：先把文件传上来拿 upload_id，
+// 再在 MCP send_message 里用 media.upload_id 引用，免得把文件塞成 base64。
+// upload_id 一次性、24 小时有效，只属于上传它的那座桥。
+func (s *Server) handleUpload(w http.ResponseWriter, r *http.Request) {
+	b := bridgeFrom(r.Context())
+	r.Body = http.MaxBytesReader(w, r.Body, domain.MaxUploadBytes+(2<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeErr(w, http.StatusBadRequest, "需要 multipart/form-data 且文件不超过 50MB: "+err.Error())
+		return
+	}
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "缺少 file 文件字段")
+		return
+	}
+	defer file.Close()
+	data, err := io.ReadAll(io.LimitReader(file, domain.MaxUploadBytes+1))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, "读取上传文件失败: "+err.Error())
+		return
+	}
+	media, err := s.saveMediaBytes(b, data, header.Header.Get("Content-Type"),
+		header.Filename, strings.TrimSpace(r.FormValue("kind")))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	now := s.svc.Now()
+	_, _ = s.st.CleanupMediaUploads(r.Context(), now, mediaUploadMaxAgeSeconds)
+	uploadID := "up_" + randomToken(16)
+	if err := s.st.CreateMediaUpload(r.Context(), uploadID, b.ID, media.Marshal(), now); err != nil {
+		writeErr(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"ok": true, "upload_id": uploadID,
+		"kind": media.Kind, "file_name": media.FileName,
+		"mime_type": media.MimeType, "file_size": media.FileSize,
+		"expires_in_seconds": mediaUploadMaxAgeSeconds,
+	})
+}
+
+func randomToken(n int) string {
+	buf := make([]byte, n)
+	if _, err := rand.Read(buf); err != nil {
+		panic(err)
+	}
+	return hex.EncodeToString(buf)
 }

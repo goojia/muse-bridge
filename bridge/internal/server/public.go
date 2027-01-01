@@ -54,6 +54,7 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	// 媒体：下载入站媒体本体（按需从 Telegram 拉取并缓存）、上传发送媒体。
 	mux.HandleFunc("GET /media/{id}", s.withBridge(s.handleMediaDownload))
 	mux.HandleFunc("POST /reply-media", s.withBridge(s.handleReplyMedia))
+	mux.HandleFunc("POST /upload", s.withBridge(s.handleUpload))
 
 	// MCP 入口：外部 MCP 客户端用桥令牌给 Muse 发消息，回复直达调用方。
 	mux.HandleFunc("POST /mcp", s.withBridge(s.handleMCP))

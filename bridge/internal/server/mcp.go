@@ -1,6 +1,7 @@
 package server
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"fmt"
@@ -140,7 +141,7 @@ func mcpTools() []map[string]any {
 			"name": "send_message",
 			"description": "给 Muse 发送一条消息并等待回复。消息进入桥的任务队列，" +
 				"Muse 处理后回复直接返回给本次调用，不会发到 Telegram。" +
-				"可附带一份媒体（图片/视频/文件，base64）。" +
+				"可附带一份媒体（图片/视频/文件）：给 url 由桥下载、先 POST /upload 拿 upload_id 引用，或 base64。" +
 				"wait_seconds 内没等到回复时返回 job_id，可用 get_reply 继续等。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -157,14 +158,15 @@ func mcpTools() []map[string]any {
 					},
 					"media": map[string]any{
 						"type":        "object",
-						"description": "可选附件：图片/视频/文件，最大 50MB",
+						"description": "可选附件：图片/视频/文件，最大 50MB。data / url / upload_id 三选一",
 						"properties": map[string]any{
+							"url":       map[string]any{"type": "string", "description": "媒体的 http/https 地址，桥代为下载（仅公网地址）"},
+							"upload_id": map[string]any{"type": "string", "description": "先 POST /upload（multipart，桥令牌）上传文件拿到的 id，一次性，24 小时内有效"},
 							"data":      map[string]any{"type": "string", "description": "文件内容的 base64"},
 							"mime_type": map[string]any{"type": "string", "description": "如 image/png、video/mp4、application/pdf"},
 							"filename":  map[string]any{"type": "string", "description": "文件名"},
 							"kind":      map[string]any{"type": "string", "description": "photo/video/document/audio/voice/animation，可空自动判断"},
 						},
-						"required": []string{"data"},
 					},
 				},
 			},
@@ -206,14 +208,9 @@ func (s *Server) mcpCallTool(w http.ResponseWriter, r *http.Request, req *rpcReq
 	switch params.Name {
 	case "send_message":
 		var args struct {
-			Text        string `json:"text"`
-			WaitSeconds *int   `json:"wait_seconds"`
-			Media       *struct {
-				Data     string `json:"data"`
-				MimeType string `json:"mime_type"`
-				Filename string `json:"filename"`
-				Kind     string `json:"kind"`
-			} `json:"media"`
+			Text        string        `json:"text"`
+			WaitSeconds *int          `json:"wait_seconds"`
+			Media       *mcpMediaArgs `json:"media"`
 		}
 		if err := json.Unmarshal(params.Arguments, &args); err != nil ||
 			(strings.TrimSpace(args.Text) == "" && args.Media == nil) {
@@ -226,7 +223,7 @@ func (s *Server) mcpCallTool(w http.ResponseWriter, r *http.Request, req *rpcReq
 		}
 		var media *domain.MediaInfo
 		if args.Media != nil {
-			m, err := s.saveMCPMedia(b, args.Media.Data, args.Media.MimeType, args.Media.Filename, args.Media.Kind)
+			m, err := s.resolveMCPMedia(r.Context(), b, args.Media)
 			if err != nil {
 				writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
 				return
@@ -341,17 +338,79 @@ func (s *Server) mcpWaitReply(w http.ResponseWriter, r *http.Request, req *rpcRe
 	}
 }
 
-// saveMCPMedia 解码 MCP 附件并落盘，返回媒体元数据。
-func (s *Server) saveMCPMedia(b *store.Bridge, dataB64, mimeType, filename, kind string) (*domain.MediaInfo, error) {
-	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(dataB64))
-	if err != nil {
-		data, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(dataB64))
-		if err != nil {
-			return nil, fmt.Errorf("media.data 不是合法 base64")
+// mcpMediaArgs 是 send_message 的媒体附件参数，data/url/upload_id 三选一。
+type mcpMediaArgs struct {
+	Data     string `json:"data"`
+	URL      string `json:"url"`
+	UploadID string `json:"upload_id"`
+	MimeType string `json:"mime_type"`
+	Filename string `json:"filename"`
+	Kind     string `json:"kind"`
+}
+
+const mediaUploadMaxAgeSeconds = 24 * 3600
+
+// resolveMCPMedia 把三种附件来源统一成落盘的媒体。
+//
+// base64 是 MCP 协议内唯一能带二进制的方式，但对调用方很不方便，
+// 所以另外两条路绕开它：url 由桥代下载（防 SSRF 见 media_fetch.go），
+// upload_id 是先用普通 HTTP multipart 传文件、再在 MCP 里引用。
+func (s *Server) resolveMCPMedia(ctx context.Context, b *store.Bridge, args *mcpMediaArgs) (*domain.MediaInfo, error) {
+	sources := 0
+	for _, v := range []string{args.Data, args.URL, args.UploadID} {
+		if strings.TrimSpace(v) != "" {
+			sources++
 		}
 	}
+	if sources != 1 {
+		return nil, fmt.Errorf("media 的 data / url / upload_id 必须三选一")
+	}
+
+	switch {
+	case args.UploadID != "":
+		raw, err := s.st.ClaimMediaUpload(ctx, strings.TrimSpace(args.UploadID), b.ID,
+			s.svc.Now(), mediaUploadMaxAgeSeconds)
+		if err != nil {
+			return nil, fmt.Errorf("upload_id 不存在、已用过或已过期")
+		}
+		media := domain.ParseMedia(raw)
+		if media == nil || media.LocalPath == "" {
+			return nil, fmt.Errorf("upload_id 对应的文件已不在")
+		}
+		if args.Kind != "" && domain.ValidMediaKind(args.Kind) {
+			media.Kind = args.Kind
+		}
+		return media, nil
+
+	case args.URL != "":
+		data, mimeType, filename, err := fetchMediaURL(ctx, args.URL, false)
+		if err != nil {
+			return nil, err
+		}
+		if args.MimeType != "" {
+			mimeType = args.MimeType
+		}
+		if args.Filename != "" {
+			filename = args.Filename
+		}
+		return s.saveMediaBytes(b, data, mimeType, filename, args.Kind)
+
+	default:
+		data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(args.Data))
+		if err != nil {
+			data, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(args.Data))
+			if err != nil {
+				return nil, fmt.Errorf("media.data 不是合法 base64")
+			}
+		}
+		return s.saveMediaBytes(b, data, args.MimeType, args.Filename, args.Kind)
+	}
+}
+
+// saveMediaBytes 校验并落盘一份媒体字节。
+func (s *Server) saveMediaBytes(b *store.Bridge, data []byte, mimeType, filename, kind string) (*domain.MediaInfo, error) {
 	if len(data) == 0 {
-		return nil, fmt.Errorf("media.data 为空")
+		return nil, fmt.Errorf("媒体文件为空")
 	}
 	if int64(len(data)) > domain.MaxUploadBytes {
 		return nil, fmt.Errorf("媒体超过 50MB 上限")
