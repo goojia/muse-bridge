@@ -311,7 +311,7 @@ function page(opts: PageOpts, body: string): Response {
 </head>
 <body>
 <header><div class="wrap bar">
-<a class="brand" href="/">Muse Bridge<span>Telegram ↔ Muse</span></a>
+<a class="brand" href="/">Muse Bridge</a>
 <nav>${navHtml}</nav>
 </div></header>
 <main class="wrap">
@@ -809,6 +809,7 @@ async function createBridge(env: Env, req: Request, form: FormData): Promise<Res
 interface ConversationRow {
   id: number;
   bridge_id: number;
+  platform: string;
   chat_id: number;
   chat_type: string;
   title: string | null;
@@ -1153,6 +1154,18 @@ ${before ? `<p><a href="/conversations/${conv.id}">回到最新</a></p>` : ""}`;
 }
 
 
+// 平台显示名：会话列表按平台命名，接入新平台时在这里加。
+function platformName(platform: string): string {
+  const names: Record<string, string> = {
+    telegram: "Telegram",
+    mcp: "MCP",
+    wechat: "微信",
+    qq: "QQ",
+    feishu: "飞书",
+  };
+  return names[platform] || platform;
+}
+
 // ---------- 会话列表 ----------
 
 interface ConvListRow extends ConversationRow {
@@ -1185,7 +1198,7 @@ async function conversationsPage(env: Env, req: Request): Promise<Response> {
         ? list
             .map(
               (c) =>
-                `<a href="/conversations/${c.id}">${esc(c.title || c.chat_id)}</a>${c.pending_count ? ` <span class="pill warn">待处理 ${c.pending_count}</span>` : ""} <span style="color:var(--muted);font-size:12px">${c.message_count} 条</span>`,
+                `<a href="/conversations/${c.id}">${esc(platformName(c.platform || "telegram"))}</a>${c.pending_count ? ` <span class="pill warn">待处理 ${c.pending_count}</span>` : ""} <span style="color:var(--muted);font-size:12px">${c.message_count} 条</span>`,
             )
             .join('<span style="color:var(--muted)"> · </span>')
         : `<span style="color:var(--muted)">暂无会话</span>`;
@@ -1195,12 +1208,6 @@ async function conversationsPage(env: Env, req: Request): Promise<Response> {
   const body = `<h1>会话</h1>
 <div class="card">
 ${bridges.length ? `<ul class="list">${rows}</ul>` : `<div class="empty">还没有桥。点顶部「搭桥」开一座。</div>`}
-</div>
-<div class="card">
-<div class="row" style="gap:10px">
-<a class="btn" href="/export">导出</a>
-<a class="btn" href="/backup">存档</a>
-</div>
 </div>`;
   return page(
     { title: "会话", active: "conversations", csrf, flash: readFlash(req), cookies },
@@ -1234,7 +1241,7 @@ ${bridges.map((b) => `<option value="${b.id}">${esc(b.name)}（${esc(b.slug)}）
 <button class="btn" name="format" value="json">下载 JSON</button>
 </div>
 </form>`;
-  return page({ title: "导出", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "导出", active: "settings", csrf, flash: readFlash(req), cookies }, body);
 }
 
 // parseExportTime 解析导出时间范围（上海时区）；纯日期的结束时间含当天。
@@ -1400,7 +1407,7 @@ ${
 <p class="sub" style="margin:6px 0 0">超期的记录从 D1 清理，R2 归档保留。</p>
 <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
 </form>`;
-  return page({ title: "存档", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "存档", active: "settings", csrf, flash: readFlash(req), cookies }, body);
 }
 
 async function backupRun(env: Env): Promise<Response> {
@@ -1446,6 +1453,13 @@ async function accountPage(env: Env, req: Request): Promise<Response> {
 <p class="sub" style="margin:6px 0 0">至少 8 位，改完所有登录失效。</p>
 <div class="row" style="margin-top:18px"><button class="btn primary">保存</button></div>
 </form>
+<div class="card">
+<h2>记录</h2>
+<div class="row" style="gap:10px">
+<a class="btn" href="/export">导出</a>
+<a class="btn" href="/backup">存档</a>
+</div>
+</div>
 <div class="card">
 <h2>退出</h2>
 <form method="post" action="/logout" style="margin:0">${csrfField(csrf)}<button class="btn">退出登录</button></form>

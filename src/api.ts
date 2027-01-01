@@ -123,6 +123,7 @@ async function pendingCount(env: Env, bridgeId: number): Promise<number> {
 // ---------- 入队 ----------
 
 interface Inbound {
+  platform: string; // telegram / mcp，未来 wechat/qq/feishu 等
   chatId: number;
   chatType: string;
   chatTitle: string;
@@ -165,15 +166,16 @@ async function ingestInbound(
     }
   }
   const conv = await env.DB.prepare(
-    `INSERT INTO conversations (bridge_id, chat_id, chat_type, title, last_message_at, created_at)
-     VALUES (?,?,?,?,?,?)
+    `INSERT INTO conversations (bridge_id, platform, chat_id, chat_type, title, last_message_at, created_at)
+     VALUES (?,?,?,?,?,?,?)
      ON CONFLICT(bridge_id, chat_id) DO UPDATE SET
+       platform=excluded.platform,
        last_message_at=excluded.last_message_at,
        title=CASE WHEN excluded.title<>'' THEN excluded.title ELSE conversations.title END,
        chat_type=excluded.chat_type
      RETURNING id`,
   )
-    .bind(bridgeId, inb.chatId, inb.chatType, inb.chatTitle, inb.createdAt, now)
+    .bind(bridgeId, inb.platform, inb.chatId, inb.chatType, inb.chatTitle, inb.createdAt, now)
     .first<{ id: number }>();
   const convId = conv!.id;
   let msg: { id: number } | null;
@@ -242,6 +244,7 @@ export async function ingestMcp(
 ): Promise<number> {
   const now = nowSec();
   const { jobId } = await ingestInbound(env, bridge.id, {
+    platform: "mcp",
     chatId: 0,
     chatType: "mcp",
     chatTitle: "MCP",
@@ -399,6 +402,7 @@ async function ingestUpdate(
   const { text, kind, hint } = contentOf(m);
   const media = mediaFromTelegram(m);
   const { messageId, created } = await ingestInbound(env, bridge.id, {
+    platform: "telegram",
     chatId: m.chat.id,
     chatType: m.chat.type,
     chatTitle: m.chat.title || displayName(m.from),
