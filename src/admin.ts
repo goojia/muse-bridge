@@ -1156,42 +1156,50 @@ ${before ? `<p><a href="/conversations/${conv.id}">回到最新</a></p>` : ""}`;
 // ---------- 会话列表 ----------
 
 interface ConvListRow extends ConversationRow {
-  bridge_name: string;
   message_count: number;
   pending_count: number;
 }
 
 async function conversationsPage(env: Env, req: Request): Promise<Response> {
   const { csrf, cookies } = ensureCSRF(req);
+  const { results: bridges } = await env.DB.prepare(
+    "SELECT id, name FROM bridges ORDER BY id",
+  ).all<{ id: number; name: string }>();
   const { results: convs } = await env.DB.prepare(
-    `SELECT c.*, b.name AS bridge_name,
+    `SELECT c.*,
        (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS message_count,
        (SELECT COUNT(*) FROM jobs j JOIN messages m ON m.id=j.message_id
          WHERE m.conversation_id=c.id AND j.status IN ('pending','processing')) AS pending_count
-       FROM conversations c JOIN bridges b ON b.id=c.bridge_id
-       ORDER BY c.last_message_at DESC LIMIT 200`,
+       FROM conversations c ORDER BY c.last_message_at DESC LIMIT 500`,
   ).all<ConvListRow>();
+  const byBridge = new Map<number, ConvListRow[]>();
+  for (const c of convs) {
+    const arr = byBridge.get(c.bridge_id) || [];
+    arr.push(c);
+    byBridge.set(c.bridge_id, arr);
+  }
+  const rows = bridges
+    .map((b) => {
+      const list = byBridge.get(b.id) || [];
+      const links = list.length
+        ? list
+            .map(
+              (c) =>
+                `<a href="/conversations/${c.id}">${esc(c.title || c.chat_id)}</a>${c.pending_count ? ` <span class="pill warn">待处理 ${c.pending_count}</span>` : ""} <span style="color:var(--muted);font-size:12px">${c.message_count} 条</span>`,
+            )
+            .join('<span style="color:var(--muted)"> · </span>')
+        : `<span style="color:var(--muted)">暂无会话</span>`;
+      return `<li><div class="grow"><a href="/bridges/${b.id}"><strong>${esc(b.name)}</strong></a><span style="color:var(--muted)">：</span>${links}</div></li>`;
+    })
+    .join("");
   const body = `<h1>会话</h1>
 <div class="card">
-${
-  convs.length
-    ? `<ul class="list">${convs
-        .map(
-          (c) => `<li><div class="grow">
-<a href="/conversations/${c.id}">${esc(c.title || c.chat_id)}</a>
-<span class="pill mute">${esc(c.bridge_name)}</span>
-<span class="pill mute">${esc(c.chat_type)}</span>
-${c.pending_count ? `<span class="pill warn">待处理 ${c.pending_count}</span>` : ""}
-</div><span style="color:var(--muted);font-size:12px">${c.message_count} 条 · ${esc(ts(c.last_message_at))}</span></li>`,
-        )
-        .join("")}</ul>`
-    : `<div class="empty">还没有会话。给机器人发一条消息试试。</div>`
-}
+${bridges.length ? `<ul class="list">${rows}</ul>` : `<div class="empty">还没有桥。点顶部「搭桥」开一座。</div>`}
 </div>
 <div class="card">
 <div class="row" style="gap:10px">
 <a class="btn" href="/export">导出</a>
-<a class="btn" href="/backup">备份</a>
+<a class="btn" href="/backup">存档</a>
 </div>
 </div>`;
   return page(
@@ -1339,7 +1347,7 @@ async function exportDownload(env: Env, url: URL): Promise<Response> {
   });
 }
 
-// ---------- 备份（R2 归档） ----------
+// ---------- 存档（R2 归档） ----------
 
 interface ArchiveRow {
   day: string;
@@ -1370,7 +1378,7 @@ async function backupPage(env: Env, req: Request): Promise<Response> {
 </tr>`,
     )
     .join("");
-  const body = `<h1>备份</h1>
+  const body = `<h1>存档</h1>
 <p class="sub">每天自动归档到 R2，超期记录从 D1 清理。</p>
 <div class="card">
 <div class="row" style="justify-content:space-between;margin-bottom:12px">
@@ -1392,7 +1400,7 @@ ${
 <p class="sub" style="margin:6px 0 0">超期的记录从 D1 清理，R2 归档保留。</p>
 <div class="row" style="margin-top:16px"><button class="btn primary">保存</button></div>
 </form>`;
-  return page({ title: "备份", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
+  return page({ title: "存档", active: "conversations", csrf, flash: readFlash(req), cookies }, body);
 }
 
 async function backupRun(env: Env): Promise<Response> {
