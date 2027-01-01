@@ -111,6 +111,45 @@
 </div>
 
 <div class="card">
+  <h2>会话</h2>
+  {{if .Data.Conversations}}
+  <ul class="list">
+    {{range .Data.Conversations}}
+    <li>
+      <div class="grow">
+        <a href="/conversations/{{.ID}}">{{if .Title}}{{.Title}}{{else}}{{.ChatID}}{{end}}</a>
+        <span class="pill mute">{{.ChatType}}</span>
+        {{if .PendingCount}}<span class="pill warn">待处理 {{.PendingCount}}</span>{{end}}
+      </div>
+      <span style="color:var(--muted);font-size:12px">{{.MessageCount}} 条 · {{ts .LastMessageAt}}</span>
+    </li>
+    {{end}}
+  </ul>
+  {{else}}<div class="empty">还没有收到消息。把机器人拉进对话，发一条试试。</div>{{end}}
+</div>
+
+{{if .Data.DeadJobs}}
+<div class="card">
+  <h2>死信</h2>
+  <div class="tw">
+  <table>
+    <thead><tr><th>时间</th><th>内容</th><th>错误</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.DeadJobs}}
+      <tr>
+        <td class="mono">{{ts .UpdatedAt}}</td>
+        <td style="max-width:300px">{{truncate .Text 100}}</td>
+        <td style="max-width:200px;color:var(--err)">{{truncate .LastError 80}}</td>
+        <td><form method="post" action="/jobs/{{.JobID}}/replay" style="margin:0"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn">重放</button></form></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</div>
+{{end}}
+
+<div class="card">
   <h2>设置</h2>
   <form method="post" action="/bridges/{{.Data.Bridge.ID}}/settings"><input type="hidden" name="csrf_token" value="{{.CSRF}}">
     <label>名字</label>
@@ -140,7 +179,7 @@
       {{end}}
     </form>
     <a class="btn danger" href="/bridges/{{.Data.Bridge.ID}}/delete">删除</a>
-    <span class="sub" style="margin:0">删除会连同该桥的令牌与未处理消息一起清掉，不可恢复。</span>
+    <span class="sub" style="margin:0">删除会连同该桥的全部会话、消息、令牌一起清掉，不可恢复。</span>
   </div>
 </div>
 {{template "foot" .}}

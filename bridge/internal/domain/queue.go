@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"muse-bridge/internal/store"
@@ -46,119 +45,56 @@ type ClaimedMessage struct {
 // 都调用同一份 Reap——v1 只有 /poll 会回收过期租约，而 /poll 又只在
 // pending-count>0 时被调用，于是 agent 崩溃后消息永久卡在 processing。
 type Queue struct {
-	st        *store.Store
-	leaseSecs int
+	st          *store.Store
+	leaseSecs   int
+	maxAttempts int
 }
 
-// NewQueue 构造队列。leaseSecs 来自配置。
-func NewQueue(st *store.Store, leaseSecs int) *Queue {
+// NewQueue 构造队列。leaseSecs 与 maxAttempts 来自配置。
+func NewQueue(st *store.Store, leaseSecs, maxAttempts int) *Queue {
 	if leaseSecs <= 0 {
 		leaseSecs = 180
 	}
-	return &Queue{st: st, leaseSecs: leaseSecs}
+	if maxAttempts <= 0 {
+		maxAttempts = 5
+	}
+	return &Queue{st: st, leaseSecs: leaseSecs, maxAttempts: maxAttempts}
 }
 
 // DefaultLeaseSeconds 返回配置的默认租约时长。
 func (q *Queue) DefaultLeaseSeconds() int { return q.leaseSecs }
 
-// Reap 清除已过期的租约与过期未取的 MCP 回复。
+// Reap 回收已过期的租约。
 //
-// 不保留聊天记录的代价：消息内容在认领时就已清除，租约过期无法重投，
-// 只能把任务和文件一并删掉。Muse 认领后崩溃，这条消息就丢了——
-// 这是"认领即清除"的明确取舍，靠租约时长和续租避免误杀。
+// 回收会把 attempts 加一，所以一条能让 agent 反复崩溃的消息最终会进死信，
+// 而不是无限重跑。这件事必须由所有入口共同触发，否则又会退回到 v1 的死锁。
 func (q *Queue) Reap(ctx context.Context, now int64) (int, error) {
-	var files []string
 	var released int
 	err := q.st.Tx(ctx, func(tx *sql.Tx) error {
-		ids, err := queryIDs(ctx, tx,
-			`SELECT id FROM jobs
-			  WHERE (status='processing' AND claimed_at IS NOT NULL
-			         AND claimed_at + lease_seconds < ?)
-			     OR (mcp_reply_at > 0 AND mcp_reply_at < ?)`, now, now-3600)
+		res, err := tx.ExecContext(ctx,
+			`UPDATE jobs
+			    SET status='pending', lease_id=NULL, claimed_at=NULL,
+			        attempts=attempts+1, updated_at=?,
+			        last_error=COALESCE(last_error, 'lease expired')
+			  WHERE status='processing'
+			    AND claimed_at IS NOT NULL
+			    AND claimed_at + lease_seconds < ?`, now, now)
 		if err != nil {
 			return err
 		}
-		for _, id := range ids {
-			f, err := deleteJobTx(ctx, tx, id)
-			if err != nil {
-				return err
-			}
-			files = append(files, f...)
-			released++
+		n, _ := res.RowsAffected()
+		released = int(n)
+
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE jobs
+			    SET status='dead', lease_id=NULL, claimed_at=NULL, updated_at=?,
+			        last_error=COALESCE(last_error,'lease expired too many times')
+			  WHERE status='pending' AND attempts >= ?`, now, q.maxAttempts); err != nil {
+			return err
 		}
 		return nil
 	})
-	if err == nil {
-		removeFiles(files)
-	}
 	return released, err
-}
-
-func queryIDs(ctx context.Context, tx *sql.Tx, query string, args ...any) ([]int64, error) {
-	rows, err := tx.QueryContext(ctx, query, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	var ids []int64
-	for rows.Next() {
-		var id int64
-		if err := rows.Scan(&id); err != nil {
-			return nil, err
-		}
-		ids = append(ids, id)
-	}
-	return ids, rows.Err()
-}
-
-// deleteJobTx 删除任务及其消息行，返回待删的媒体文件路径。
-func deleteJobTx(ctx context.Context, tx *sql.Tx, jobID int64) ([]string, error) {
-	var messageID int64
-	var mediaJSON, replyMediaJSON, msgMediaJSON string
-	err := tx.QueryRowContext(ctx,
-		`SELECT j.message_id, COALESCE(j.media_json,''), COALESCE(j.mcp_reply_media_json,''),
-		        COALESCE(m.media_json,'')
-		   FROM jobs j JOIN messages m ON m.id=j.message_id WHERE j.id=?`, jobID).
-		Scan(&messageID, &mediaJSON, &replyMediaJSON, &msgMediaJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
-	}
-	if err != nil {
-		return nil, err
-	}
-	var files []string
-	for _, raw := range []string{mediaJSON, replyMediaJSON, msgMediaJSON} {
-		if m := ParseMedia(raw); m != nil && m.LocalPath != "" {
-			files = append(files, m.LocalPath)
-		}
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM jobs WHERE id=?`, jobID); err != nil {
-		return nil, err
-	}
-	if _, err := tx.ExecContext(ctx, `DELETE FROM messages WHERE id=?`, messageID); err != nil {
-		return nil, err
-	}
-	return files, nil
-}
-
-func removeFiles(files []string) {
-	for _, f := range files {
-		_ = os.Remove(f)
-	}
-}
-
-// DeleteJob 删除任务、消息与媒体文件（MCP 回复交付后调用）。
-func (q *Queue) DeleteJob(ctx context.Context, jobID int64) error {
-	var files []string
-	err := q.st.Tx(ctx, func(tx *sql.Tx) error {
-		f, err := deleteJobTx(ctx, tx, jobID)
-		files = f
-		return err
-	})
-	if err == nil {
-		removeFiles(files)
-	}
-	return err
 }
 
 // PendingCount 返回某座桥当前可认领的任务数。
@@ -229,21 +165,6 @@ func (q *Queue) Claim(ctx context.Context, bridgeID int64, limit, leaseSeconds, 
 			if err != nil {
 				return err
 			}
-			// 认领即清除：内容已经交给认领者，桥不再保留。
-			// 只留下回复路由（chat/来源）和媒体引用（文件本体在 ack 前供下载，
-			// ack 时删除）。认领者崩溃则消息丢失，不重投。
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE jobs SET media_json=(SELECT media_json FROM messages WHERE id=?) WHERE id=?`,
-				cm.MessageID, id); err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx,
-				`UPDATE messages SET text='', content_kind='', content_hint=NULL,
-				        sender_id=NULL, sender_name=NULL, sender_username=NULL,
-				        media_json=NULL, tg_parts=NULL
-				  WHERE id=?`, cm.MessageID); err != nil {
-				return err
-			}
 			out = append(out, cm)
 		}
 		return nil
@@ -299,40 +220,18 @@ func (q *Queue) Extend(ctx context.Context, jobID int64, leaseID string, leaseSe
 	return nil
 }
 
-// Ack 标记完成并清除：任务、消息、媒体文件全部删除，不留记录。
-//
-// 例外是 MCP 来源且回复已定稿的任务：回复还要等调用方取走，
-// 先标 done，交付后由 DeleteJob 清除（超时未取由 Reap 清除）。
+// Ack 标记完成。
 func (q *Queue) Ack(ctx context.Context, jobID int64, leaseID string, now int64) error {
-	var files []string
-	err := q.st.Tx(ctx, func(tx *sql.Tx) error {
-		var source string
-		var mcpReplyAt int64
-		err := tx.QueryRowContext(ctx,
-			`SELECT m.source, j.mcp_reply_at FROM jobs j
-			   JOIN messages m ON m.id=j.message_id
-			  WHERE j.id=? AND j.lease_id=? AND j.status='processing'`,
-			jobID, leaseID).Scan(&source, &mcpReplyAt)
-		if errors.Is(err, sql.ErrNoRows) {
-			return ErrLeaseMismatch
-		}
-		if err != nil {
-			return err
-		}
-		if source == "mcp" && mcpReplyAt > 0 {
-			_, err := tx.ExecContext(ctx,
-				`UPDATE jobs SET status='done', lease_id=NULL, claimed_at=NULL, updated_at=?
-				  WHERE id=?`, now, jobID)
-			return err
-		}
-		f, err := deleteJobTx(ctx, tx, jobID)
-		files = f
+	res, err := q.st.DB().ExecContext(ctx,
+		`UPDATE jobs SET status='done', lease_id=NULL, claimed_at=NULL, updated_at=?
+		  WHERE id=? AND lease_id=? AND status='processing'`, now, jobID, leaseID)
+	if err != nil {
 		return err
-	})
-	if err == nil {
-		removeFiles(files)
 	}
-	return err
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrLeaseMismatch
+	}
+	return nil
 }
 
 // FailResult 描述一次失败的处置结果。
@@ -342,11 +241,9 @@ type FailResult struct {
 	RetryAfter int64  `json:"retry_in_sec"`
 }
 
-// Fail 记录失败并清除。内容认领时已清除，无法重试或进死信，
-// 失败即丢弃：任务、消息、媒体文件全部删除。
+// Fail 记录失败：指数退避重试，超过上限进死信。
 func (q *Queue) Fail(ctx context.Context, jobID int64, leaseID, reason string, now int64) (FailResult, error) {
 	var out FailResult
-	var files []string
 	err := q.st.Tx(ctx, func(tx *sql.Tx) error {
 		var attempts int
 		err := tx.QueryRowContext(ctx,
@@ -358,18 +255,49 @@ func (q *Queue) Fail(ctx context.Context, jobID int64, leaseID, reason string, n
 		if err != nil {
 			return err
 		}
-		f, err := deleteJobTx(ctx, tx, jobID)
-		if err != nil {
+		attempts++
+		if len(reason) > 500 {
+			reason = reason[:500]
+		}
+		if attempts >= q.maxAttempts {
+			if _, err := tx.ExecContext(ctx,
+				`UPDATE jobs SET status='dead', attempts=?, last_error=?,
+				        lease_id=NULL, claimed_at=NULL, updated_at=? WHERE id=?`,
+				attempts, reason, now, jobID); err != nil {
+				return err
+			}
+			out = FailResult{Status: "dead", Attempts: attempts}
+			return nil
+		}
+		backoff := int64(10) << (attempts - 1)
+		if backoff > 600 {
+			backoff = 600
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE jobs SET status='pending', attempts=?, last_error=?,
+			        next_retry_at=?, lease_id=NULL, claimed_at=NULL, updated_at=?
+			  WHERE id=?`, attempts, reason, now+backoff, now, jobID); err != nil {
 			return err
 		}
-		files = f
-		out = FailResult{Status: "dead", Attempts: attempts + 1}
+		out = FailResult{Status: "pending", Attempts: attempts, RetryAfter: backoff}
 		return nil
 	})
-	if err == nil {
-		removeFiles(files)
-	}
 	return out, err
+}
+
+// Replay 把死信放回队列。
+func (q *Queue) Replay(ctx context.Context, jobID, now int64) error {
+	res, err := q.st.DB().ExecContext(ctx,
+		`UPDATE jobs SET status='pending', attempts=0, next_retry_at=0,
+		        last_error=NULL, mcp_reply=NULL, mcp_reply_at=0,
+		        updated_at=? WHERE id=? AND status='dead'`, now, jobID)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return fmt.Errorf("任务 %d 不在死信状态", jobID)
+	}
+	return nil
 }
 
 func newLeaseID() string {

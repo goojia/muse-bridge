@@ -1,10 +1,12 @@
 {{template "head" .}}
 <h1>总览</h1>
-<p class="sub">所有桥共用一个进程，每座桥有独立的机器人和令牌。桥不保存聊天记录，消息被认领后即清除。</p>
+<p class="sub">所有桥共用一个进程，每座桥有独立的机器人、令牌和聊天记录。</p>
 
 <div class="grid stats" style="margin-bottom:18px">
+  <div class="stat"><b>{{.Data.TodayMessages}}</b><span>今日消息</span></div>
   <div class="stat"><b>{{.Data.Pending}}</b><span>待处理</span></div>
   <div class="stat"><b>{{.Data.Processing}}</b><span>处理中</span></div>
+  <div class="stat"><b>{{.Data.Dead}}</b><span>死信</span></div>
 </div>
 
 <div class="card">
@@ -15,14 +17,7 @@
   {{if .Data.Bridges}}
   <ul class="list">
     {{range .Data.Bridges}}
-    <li>
-      <div class="grow">
-        <a href="/bridges/{{.ID}}">{{.Name}}</a>
-        {{if eq .Status "active"}}<span class="pill">运行中</span>{{else}}<span class="pill mute">已暂停</span>{{end}}
-        {{if .Pending}}<span class="pill warn">待处理 {{.Pending}}</span>{{end}}
-      </div>
-      <span style="color:var(--muted);font-size:12px">{{.Mode}}</span>
-    </li>
+    <li><a href="/bridges/{{.ID}}">{{.Name}}</a></li>
     {{end}}
   </ul>
   {{else}}
@@ -30,4 +25,26 @@
   {{end}}
 </div>
 
+{{if .Data.DeadJobs}}
+<div class="card">
+  <h2>死信</h2>
+  <p class="sub" style="margin-bottom:10px">这些消息重试到上限仍未成功。先检查 Muse 和网络，再点重放。</p>
+  <div class="tw">
+  <table class="t-dead">
+    <thead><tr><th>时间</th><th>会话</th><th>内容</th><th>错误</th><th></th></tr></thead>
+    <tbody>
+    {{range .Data.DeadJobs}}
+      <tr>
+        <td class="mono">{{ts .UpdatedAt}}</td>
+        <td>{{if .ChatTitle}}{{.ChatTitle}}{{else}}{{.ChatID}}{{end}}</td>
+        <td style="max-width:320px">{{truncate .Text 120}}</td>
+        <td style="max-width:220px;color:var(--err)">{{truncate .LastError 100}}</td>
+        <td><form method="post" action="/jobs/{{.JobID}}/replay" style="margin:0"><input type="hidden" name="csrf_token" value="{{$.CSRF}}"><button class="btn">重放</button></form></td>
+      </tr>
+    {{end}}
+    </tbody>
+  </table>
+  </div>
+</div>
+{{end}}
 {{template "foot" .}}

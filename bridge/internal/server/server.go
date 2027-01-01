@@ -5,7 +5,7 @@
 //     同时保留 127.0.0.1 的独立监听作为兜底入口。
 //
 // 两组接口共用同一个端口，路径不重叠：API 用 /poll、/reply 这类动词，
-// 后台页面用 /bridges、/upgrade 这类名词，根路径 {$} 精确匹配给总览。
+// 后台页面用 /bridges、/export 这类名词，根路径 {$} 精确匹配给总览。
 package server
 
 import (
@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"strings"
 
+	"muse-bridge/internal/backup"
 	"muse-bridge/internal/config"
 	"muse-bridge/internal/domain"
 	"muse-bridge/internal/secret"
@@ -30,6 +31,8 @@ type Server struct {
 	st  *store.Store
 	// up 为 nil 表示在线升级被禁用（BRIDGE_UPGRADE_DISABLED=1）。
 	up *upgrade.Service
+	// bk 为 nil 表示在线备份被禁用（BRIDGE_BACKUP_DISABLED=1）。
+	bk *backup.Service
 }
 
 // New 构造 Server。
@@ -45,6 +48,12 @@ func (s *Server) SetUpgrader(up *upgrade.Service) { s.up = up }
 
 // Upgrader 返回升级服务，nil 表示该实例不支持在线升级。
 func (s *Server) Upgrader() *upgrade.Service { return s.up }
+
+// SetBackup 挂上归档与备份服务。传 nil 表示该实例不提供在线备份。
+func (s *Server) SetBackup(bk *backup.Service) { s.bk = bk }
+
+// Backuper 返回备份服务，nil 表示该实例不支持在线备份。
+func (s *Server) Backuper() *backup.Service { return s.bk }
 
 type ctxKey string
 

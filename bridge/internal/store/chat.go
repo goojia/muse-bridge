@@ -3,8 +3,8 @@ package store
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
+	"strings"
 )
 
 // Conversation 是一段对话（私聊或群）。
@@ -16,6 +16,8 @@ type Conversation struct {
 	Title         string
 	LastMessageAt int64
 	CreatedAt     int64
+	MessageCount  int
+	PendingCount  int
 }
 
 // Inbound 是一条待入库的入站消息。
@@ -115,7 +117,48 @@ func (s *Store) IngestInbound(ctx context.Context, in *Inbound, now int64) (mess
 	return messageID, jobID, created, err
 }
 
-// MessageMedia 是一条消息的媒体信息（下载接口用）。
+// InsertOutbound 记录一条桥发出的消息。source 为 telegram 或 mcp。
+func (s *Store) InsertOutbound(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	text, kind, partsJSON string, idempotencyKey string, now int64) (int64, error) {
+	return s.insertOutbound(ctx, bridgeID, convID, tgMessageID, replyTo,
+		text, kind, partsJSON, idempotencyKey, "telegram", "bot", now)
+}
+
+// InsertOutboundMCP 记录一条回给 MCP 调用方的消息（不经 Telegram）。
+func (s *Store) InsertOutboundMCP(ctx context.Context, bridgeID, convID int64,
+	text string, now int64) (int64, error) {
+	return s.insertOutbound(ctx, bridgeID, convID, 0, 0,
+		text, "text", "", "", "mcp", "muse", now)
+}
+
+// InsertOutboundMedia 记录一条带媒体的出站消息，mediaJSON 描述文件本体。
+func (s *Store) InsertOutboundMedia(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	caption, kind, mediaJSON, source string, now int64) (int64, error) {
+	sender := "bot"
+	if source == "mcp" {
+		sender = "muse"
+	}
+	return s.insertOutboundMedia(ctx, bridgeID, convID, tgMessageID, replyTo,
+		caption, kind, mediaJSON, source, sender, now)
+}
+
+func (s *Store) insertOutboundMedia(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	caption, kind, mediaJSON, source, senderName string, now int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages (bridge_id, conversation_id, direction, source, tg_message_id, reply_to_tg_id,
+		                       sender_name, text, content_kind, media_json, created_at)
+		 VALUES (?,?,'out',?,?,?,?,?,?,?,?)`,
+		bridgeID, convID, source, nullInt(tgMessageID), nullInt(replyTo),
+		senderName, caption, kind, nullStr(mediaJSON), now)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE conversations SET last_message_at=? WHERE id=?`, now, convID)
+	return res.LastInsertId()
+}
+
+// MessageMedia 是按消息 id 取媒体所需的最小信息。
 type MessageMedia struct {
 	MessageID int64
 	BridgeID  int64
@@ -128,12 +171,9 @@ type MessageMedia struct {
 // GetMessageMedia 按消息 id 取媒体信息。
 func (s *Store) GetMessageMedia(ctx context.Context, messageID int64) (*MessageMedia, error) {
 	var m MessageMedia
-	// 认领后 media_json 转移到 jobs 上（消息内容已清除），两处都查。
 	err := s.db.QueryRowContext(ctx,
-		`SELECT m.id, m.bridge_id, m.direction, m.source, m.content_kind,
-		        COALESCE(j.media_json, m.media_json, '')
-		   FROM messages m LEFT JOIN jobs j ON j.message_id=m.id
-		  WHERE m.id=?`, messageID).Scan(
+		`SELECT id, bridge_id, direction, source, content_kind, COALESCE(media_json,'')
+		   FROM messages WHERE id=?`, messageID).Scan(
 		&m.MessageID, &m.BridgeID, &m.Direction, &m.Source, &m.Kind, &m.MediaJSON)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -145,17 +185,8 @@ func (s *Store) GetMessageMedia(ctx context.Context, messageID int64) (*MessageM
 }
 
 // UpdateMessageMedia 回写 media_json（下载缓存落盘后记 local_path 用）。
-// 认领后媒体引用在 jobs 上，优先写那里，ack 删除任务时才能带走缓存文件。
 func (s *Store) UpdateMessageMedia(ctx context.Context, messageID int64, mediaJSON string) error {
-	res, err := s.db.ExecContext(ctx,
-		`UPDATE jobs SET media_json=? WHERE message_id=?`, mediaJSON, messageID)
-	if err != nil {
-		return err
-	}
-	if n, _ := res.RowsAffected(); n > 0 {
-		return nil
-	}
-	_, err = s.db.ExecContext(ctx,
+	_, err := s.db.ExecContext(ctx,
 		`UPDATE messages SET media_json=? WHERE id=?`, mediaJSON, messageID)
 	return err
 }
@@ -192,6 +223,113 @@ func (s *Store) ConversationByChat(ctx context.Context, bridgeID, chatID int64) 
 	return &c, nil
 }
 
+// ListConversations 列出某座桥（bridgeID=0 表示全部）的会话，最近活跃在前。
+func (s *Store) ListConversations(ctx context.Context, bridgeID int64, limit int) ([]*Conversation, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT c.id, c.bridge_id, c.chat_id, c.chat_type, COALESCE(c.title,''),
+	             c.last_message_at, c.created_at,
+	             (SELECT COUNT(*) FROM messages m WHERE m.conversation_id=c.id) AS cnt,
+	             (SELECT COUNT(*) FROM jobs j JOIN messages m2 ON m2.id=j.message_id
+	               WHERE m2.conversation_id=c.id AND j.status IN ('pending','processing')) AS pend
+	        FROM conversations c`
+	args := []any{}
+	if bridgeID > 0 {
+		q += ` WHERE c.bridge_id=?`
+		args = append(args, bridgeID)
+	}
+	q += ` ORDER BY c.last_message_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*Conversation
+	for rows.Next() {
+		var c Conversation
+		if err := rows.Scan(&c.ID, &c.BridgeID, &c.ChatID, &c.ChatType, &c.Title,
+			&c.LastMessageAt, &c.CreatedAt, &c.MessageCount, &c.PendingCount); err != nil {
+			return nil, err
+		}
+		out = append(out, &c)
+	}
+	return out, rows.Err()
+}
+
+// GetConversation 按 id 取会话。
+func (s *Store) GetConversation(ctx context.Context, id int64) (*Conversation, error) {
+	var c Conversation
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, bridge_id, chat_id, chat_type, COALESCE(title,''), last_message_at, created_at
+		   FROM conversations WHERE id=?`, id).Scan(
+		&c.ID, &c.BridgeID, &c.ChatID, &c.ChatType, &c.Title, &c.LastMessageAt, &c.CreatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &c, nil
+}
+
+// MessageRow 是后台聊天记录里的一行。
+type MessageRow struct {
+	ID             int64
+	Direction      string
+	TgMessageID    int64
+	ReplyToTgID    int64
+	SenderName     string
+	SenderUsername string
+	Text           string
+	ContentKind    string
+	ContentHint    string
+	CreatedAt      int64
+	JobStatus      string
+	JobAttempts    int
+	LastError      string
+	MediaJSON      string
+}
+
+// ListMessages 按会话翻页，beforeID=0 表示最新一页。
+func (s *Store) ListMessages(ctx context.Context, convID, beforeID int64, limit int) ([]*MessageRow, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	q := `SELECT m.id, m.direction, COALESCE(m.tg_message_id,0), COALESCE(m.reply_to_tg_id,0),
+	             COALESCE(m.sender_name,''), COALESCE(m.sender_username,''), m.text,
+	             m.content_kind, COALESCE(m.content_hint,''), m.created_at,
+	             COALESCE(j.status,''), COALESCE(j.attempts,0), COALESCE(j.last_error,''), COALESCE(m.media_json,'')
+	        FROM messages m LEFT JOIN jobs j ON j.message_id=m.id
+	       WHERE m.conversation_id=?`
+	args := []any{convID}
+	if beforeID > 0 {
+		q += ` AND m.id < ?`
+		args = append(args, beforeID)
+	}
+	q += ` ORDER BY m.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*MessageRow
+	for rows.Next() {
+		var m MessageRow
+		if err := rows.Scan(&m.ID, &m.Direction, &m.TgMessageID, &m.ReplyToTgID,
+			&m.SenderName, &m.SenderUsername, &m.Text, &m.ContentKind, &m.ContentHint,
+			&m.CreatedAt, &m.JobStatus, &m.JobAttempts, &m.LastError, &m.MediaJSON); err != nil {
+			return nil, err
+		}
+		out = append(out, &m)
+	}
+	return out, rows.Err()
+}
+
 // StatusCounts 返回某座桥的任务状态分布。
 func (s *Store) StatusCounts(ctx context.Context, bridgeID int64) (map[string]int, error) {
 	q := `SELECT status, COUNT(*) FROM jobs`
@@ -218,6 +356,152 @@ func (s *Store) StatusCounts(ctx context.Context, bridgeID int64) (map[string]in
 	return out, rows.Err()
 }
 
+// DeadJobs 返回最近的死信，供后台重放。
+type DeadJob struct {
+	JobID     int64
+	MessageID int64
+	BridgeID  int64
+	ChatID    int64
+	ChatTitle string
+	Text      string
+	Attempts  int
+	LastError string
+	UpdatedAt int64
+}
+
+// ListDeadJobs 列出死信。
+func (s *Store) ListDeadJobs(ctx context.Context, bridgeID int64, limit int) ([]*DeadJob, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	q := `SELECT j.id, j.message_id, j.bridge_id, c.chat_id, COALESCE(c.title,''),
+	             m.text, j.attempts, COALESCE(j.last_error,''), j.updated_at
+	        FROM jobs j
+	        JOIN messages m ON m.id=j.message_id
+	        JOIN conversations c ON c.id=m.conversation_id
+	       WHERE j.status='dead'`
+	args := []any{}
+	if bridgeID > 0 {
+		q += ` AND j.bridge_id=?`
+		args = append(args, bridgeID)
+	}
+	q += ` ORDER BY j.updated_at DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*DeadJob
+	for rows.Next() {
+		var d DeadJob
+		if err := rows.Scan(&d.JobID, &d.MessageID, &d.BridgeID, &d.ChatID, &d.ChatTitle,
+			&d.Text, &d.Attempts, &d.LastError, &d.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &d)
+	}
+	return out, rows.Err()
+}
+
+// ExportItem 是导出用的扁平行。
+type ExportItem struct {
+	CreatedAt      int64
+	Direction      string
+	BridgeName     string
+	BridgeSlug     string
+	ChatID         int64
+	ChatType       string
+	ChatTitle      string
+	SenderName     string
+	SenderUsername string
+	Text           string
+	ContentKind    string
+	TgMessageID    int64
+}
+
+// ExportMessages 导出聊天记录。bridgeID 或 convID 为 0 表示不按它过滤。
+func (s *Store) ExportMessages(ctx context.Context, bridgeID, convID, from, to int64) ([]*ExportItem, error) {
+	q := `SELECT m.created_at, m.direction, b.name, b.slug, c.chat_id, c.chat_type,
+	             COALESCE(c.title,''), COALESCE(m.sender_name,''), COALESCE(m.sender_username,''),
+	             m.text, m.content_kind, COALESCE(m.tg_message_id,0)
+	        FROM messages m
+	        JOIN conversations c ON c.id=m.conversation_id
+	        JOIN bridges b ON b.id=m.bridge_id
+	       WHERE 1=1`
+	args := []any{}
+	if bridgeID > 0 {
+		q += ` AND m.bridge_id=?`
+		args = append(args, bridgeID)
+	}
+	if convID > 0 {
+		q += ` AND m.conversation_id=?`
+		args = append(args, convID)
+	}
+	if from > 0 {
+		q += ` AND m.created_at>=?`
+		args = append(args, from)
+	}
+	if to > 0 {
+		q += ` AND m.created_at<=?`
+		args = append(args, to)
+	}
+	q += ` ORDER BY m.id ASC`
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*ExportItem
+	for rows.Next() {
+		var it ExportItem
+		if err := rows.Scan(&it.CreatedAt, &it.Direction, &it.BridgeName, &it.BridgeSlug,
+			&it.ChatID, &it.ChatType, &it.ChatTitle, &it.SenderName, &it.SenderUsername,
+			&it.Text, &it.ContentKind, &it.TgMessageID); err != nil {
+			return nil, err
+		}
+		out = append(out, &it)
+	}
+	return out, rows.Err()
+}
+
+// SearchMessages 全文检索，供后台搜索框使用。
+func (s *Store) SearchMessages(ctx context.Context, bridgeID int64, keyword string, limit int) ([]*MessageRow, error) {
+	if limit <= 0 || limit > 200 {
+		limit = 50
+	}
+	kw := "%" + strings.ReplaceAll(strings.ReplaceAll(keyword, "%", `\%`), "_", `\_`) + "%"
+	q := `SELECT m.id, m.conversation_id, m.direction, COALESCE(m.tg_message_id,0),
+	             COALESCE(m.sender_name,''), m.text, m.created_at
+	        FROM messages m WHERE m.text LIKE ? ESCAPE '\'`
+	args := []any{kw}
+	if bridgeID > 0 {
+		q += ` AND m.bridge_id=?`
+		args = append(args, bridgeID)
+	}
+	q += ` ORDER BY m.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := s.db.QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []*MessageRow
+	for rows.Next() {
+		var m MessageRow
+		var convID int64
+		if err := rows.Scan(&m.ID, &convID, &m.Direction, &m.TgMessageID, &m.SenderName,
+			&m.Text, &m.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, &m)
+	}
+	return out, rows.Err()
+}
+
 func nullInt(v int64) any {
 	if v == 0 {
 		return nil
@@ -237,39 +521,4 @@ func boolInt(b bool) int {
 		return 1
 	}
 	return 0
-}
-
-// ReferencedMediaPaths 返回所有仍被引用的媒体文件本地路径
-// （待处理消息、处理中任务、MCP 回复、未用上传），启动清理孤儿文件用。
-func (s *Store) ReferencedMediaPaths(ctx context.Context) (map[string]bool, error) {
-	out := map[string]bool{}
-	for _, q := range []string{
-		`SELECT COALESCE(media_json,'') FROM messages WHERE media_json IS NOT NULL`,
-		`SELECT COALESCE(media_json,'') FROM jobs WHERE media_json IS NOT NULL`,
-		`SELECT COALESCE(mcp_reply_media_json,'') FROM jobs WHERE mcp_reply_media_json IS NOT NULL`,
-		`SELECT COALESCE(media_json,'') FROM media_uploads`,
-	} {
-		rows, err := s.db.QueryContext(ctx, q)
-		if err != nil {
-			return nil, err
-		}
-		for rows.Next() {
-			var raw string
-			if err := rows.Scan(&raw); err != nil {
-				rows.Close()
-				return nil, err
-			}
-			var m struct {
-				LocalPath string `json:"local_path"`
-			}
-			if json.Unmarshal([]byte(raw), &m) == nil && m.LocalPath != "" {
-				out[m.LocalPath] = true
-			}
-		}
-		rows.Close()
-		if err := rows.Err(); err != nil {
-			return nil, err
-		}
-	}
-	return out, nil
 }

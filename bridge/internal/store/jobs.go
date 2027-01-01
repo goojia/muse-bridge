@@ -20,25 +20,25 @@ type JobContext struct {
 	Source     string
 	McpReply   string
 	McpReplyAt int64
-	// McpReplyMediaJSON 是 MCP 回复媒体的元数据（含本地文件路径），空表示纯文本。
-	McpReplyMediaJSON string
-	MediaJSON         string
-	LastError         string
-	ChatID            int64
-	ChatType          string
-	ChatTitle         string
-	TgMessageID       int64
-	ReplyToTgID       int64
-	Text              string
-	ContentKind       string
-	ContentHint       string
-	SenderName        string
-	CreatedAt         int64
+	// McpReplyMediaID 是 MCP 回复媒体所在的出站消息 id，0 表示纯文本回复。
+	McpReplyMediaID int64
+	MediaJSON       string
+	LastError       string
+	ChatID          int64
+	ChatType        string
+	ChatTitle       string
+	TgMessageID     int64
+	ReplyToTgID     int64
+	Text            string
+	ContentKind     string
+	ContentHint     string
+	SenderName      string
+	CreatedAt       int64
 }
 
 const jobSelect = `SELECT j.id, j.message_id, j.bridge_id, m.conversation_id, j.status, j.attempts,
        COALESCE(j.lease_id,''), j.reply_tg_id, m.source, COALESCE(j.mcp_reply,''),
-       j.mcp_reply_at, COALESCE(j.mcp_reply_media_json,''), COALESCE(j.media_json, m.media_json, ''), COALESCE(j.last_error,''), c.chat_id, c.chat_type, COALESCE(c.title,''),
+       j.mcp_reply_at, j.mcp_reply_media_id, COALESCE(m.media_json,''), COALESCE(j.last_error,''), c.chat_id, c.chat_type, COALESCE(c.title,''),
        COALESCE(m.tg_message_id,0), COALESCE(m.reply_to_tg_id,0), m.text, m.content_kind,
        COALESCE(m.content_hint,''), COALESCE(m.sender_name,''), m.created_at
   FROM jobs j
@@ -50,7 +50,7 @@ func (s *Store) GetJob(ctx context.Context, jobID int64) (*JobContext, error) {
 	var j JobContext
 	err := s.db.QueryRowContext(ctx, jobSelect+` WHERE j.id=?`, jobID).Scan(
 		&j.JobID, &j.MessageID, &j.BridgeID, &j.ConversationID, &j.Status, &j.Attempts,
-		&j.LeaseID, &j.ReplyTgID, &j.Source, &j.McpReply, &j.McpReplyAt, &j.McpReplyMediaJSON, &j.MediaJSON, &j.LastError,
+		&j.LeaseID, &j.ReplyTgID, &j.Source, &j.McpReply, &j.McpReplyAt, &j.McpReplyMediaID, &j.MediaJSON, &j.LastError,
 		&j.ChatID, &j.ChatType, &j.ChatTitle,
 		&j.TgMessageID, &j.ReplyToTgID, &j.Text, &j.ContentKind,
 		&j.ContentHint, &j.SenderName, &j.CreatedAt)
@@ -91,11 +91,10 @@ func (s *Store) SetMcpReply(ctx context.Context, jobID int64, text string, final
 	return err
 }
 
-// SetMcpReplyMedia 保存带媒体的 MCP 回复并定稿。媒体只暂存在任务上，
-// 调用方取走回复后任务与文件一并删除，不留记录。
-func (s *Store) SetMcpReplyMedia(ctx context.Context, jobID int64, text, mediaJSON string, now int64) error {
+// SetMcpReplyMedia 保存带媒体的 MCP 回复并定稿。
+func (s *Store) SetMcpReplyMedia(ctx context.Context, jobID int64, text string, mediaMessageID, now int64) error {
 	_, err := s.db.ExecContext(ctx,
-		`UPDATE jobs SET mcp_reply=?, mcp_reply_at=?, mcp_reply_media_json=?, updated_at=? WHERE id=?`,
-		text, now, mediaJSON, now, jobID)
+		`UPDATE jobs SET mcp_reply=?, mcp_reply_at=?, mcp_reply_media_id=?, updated_at=? WHERE id=?`,
+		text, now, mediaMessageID, now, jobID)
 	return err
 }

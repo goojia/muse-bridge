@@ -166,7 +166,7 @@ func newFixture(t *testing.T) *fixture {
 	cfg := &config.Config{
 		Addr: "127.0.0.1:0", PublicURL: "https://bridge.test",
 		DataDir: dir, AdminUser: "admin", AdminPassword: "pw",
-		DefaultMode: "webhook", LeaseSeconds: 180,
+		DefaultMode: "webhook", LeaseSeconds: 180, MaxAttempts: 3,
 		Secret: bytes.Repeat([]byte{1}, 32),
 	}
 	box, _ := secret.NewBox(cfg.Secret)
@@ -180,7 +180,7 @@ func newFixture(t *testing.T) *fixture {
 	}
 	factory.SetBaseURL(ts.URL)
 
-	queue := domain.NewQueue(st, 180)
+	queue := domain.NewQueue(st, 180, 3)
 	svc := domain.NewService(st, queue, box, factory, cfg.PublicURL)
 	srv := server.New(cfg, svc, st)
 
@@ -359,14 +359,31 @@ func TestWebhookToReplyFlow(t *testing.T) {
 		t.Fatalf("Telegram 应收到一条回复，实际 %v", f.tg.sent)
 	}
 
-	// 6. 任务完成且不留记录：任务与消息全部清除
-	if _, err := f.st.GetJob(t.Context(), m.ID); err == nil {
-		t.Fatal("回复后任务应清除")
+	// 6. 任务完成、出站消息落库
+	job, err := f.st.GetJob(t.Context(), m.ID)
+	if err != nil {
+		t.Fatal(err)
 	}
-	var cnt int
-	if err := f.st.DB().QueryRow(`SELECT COUNT(*) FROM messages`).Scan(&cnt); err != nil || cnt != 0 {
-		t.Fatalf("回复后消息应清除，cnt=%d err=%v", cnt, err)
+	if job.Status != "done" {
+		t.Fatalf("任务应完成，实际 %s", job.Status)
 	}
+	items, err := f.st.ExportMessages(t.Context(), f.bridge.ID, 0, 0, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var out int
+	for _, it := range items {
+		if it.Direction == "out" {
+			out++
+			if it.Text != "在的，你说" {
+				t.Fatalf("出站记录内容不对: %q", it.Text)
+			}
+		}
+	}
+	if out != 1 {
+		t.Fatalf("应有 1 条出站记录，实际 %d", out)
+	}
+
 	// 7. 再次认领应为空
 	w = f.do(t, "GET", "/poll", "", f.auth())
 	if !strings.Contains(w.Body.String(), `"messages":[]`) {
@@ -513,14 +530,15 @@ func TestPendingCountReapsExpiredLease(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	// 不保存聊天记录：认领即清除内容，过期租约直接删除、不重投。
 	w = f.do(t, "GET", "/pending-count?bridge=demo", "", nil)
-	if !strings.Contains(w.Body.String(), `"pending":0`) {
-		t.Fatalf("过期租约应被清除，得到 %s", w.Body)
+	if !strings.Contains(w.Body.String(), `"pending":1`) {
+		t.Fatalf("过期租约应被回收成可认领，得到 %s", w.Body)
 	}
+
+	// 再认领一次，attempts 必须加一，否则会无限重跑。
 	w = f.do(t, "GET", "/poll", "", f.auth())
-	if !strings.Contains(w.Body.String(), `"messages":[]`) {
-		t.Fatalf("清除后不应再认领到: %s", w.Body)
+	if !strings.Contains(w.Body.String(), `"attempts":1`) {
+		t.Fatalf("回收后 attempts 应为 1，得到 %s", w.Body)
 	}
 }
 
@@ -652,6 +670,7 @@ func TestAdminPagesRender(t *testing.T) {
 		"/":            "总览",
 		"/bridges/new": "新建桥",
 		"/bridges/1":   "接入 Muse",
+		"/export":      "导出聊天记录",
 	}
 	for path, marker := range pages {
 		req := httptest.NewRequest("GET", path, nil)
@@ -670,13 +689,51 @@ func TestAdminPagesRender(t *testing.T) {
 // 未登录访问后台页面必须跳转，不能泄漏任何数据。
 func TestAdminRequiresLogin(t *testing.T) {
 	f := newFixture(t)
-	for _, path := range []string{"/", "/bridges/new", "/bridges/1"} {
+	for _, path := range []string{"/", "/bridges/new", "/export", "/bridges/1"} {
 		req := httptest.NewRequest("GET", path, nil)
 		w := httptest.NewRecorder()
 		f.admin.ServeHTTP(w, req)
 		if w.Code != http.StatusSeeOther {
 			t.Fatalf("%s 未登录应 303，实际 %d", path, w.Code)
 		}
+	}
+}
+
+// 聊天详情页要能渲染出真实消息，包括出站气泡。
+func TestConversationPageShowsMessages(t *testing.T) {
+	f := newFixture(t)
+	_ = f.do(t, "POST", "/tg/demo", sampleUpdate,
+		map[string]string{"X-Telegram-Bot-Api-Secret-Token": "hook-secret"})
+	w := f.do(t, "GET", "/poll", "", f.auth())
+	var poll struct {
+		LeaseID  string `json:"lease_id"`
+		Messages []struct {
+			ID int64 `json:"id"`
+		} `json:"messages"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &poll)
+	body := fmt.Sprintf(`{"id":%d,"lease_id":%q,"text":"这是机器人的回答"}`, poll.Messages[0].ID, poll.LeaseID)
+	if w := f.do(t, "POST", "/reply", body, f.auth()); w.Code != 200 {
+		t.Fatalf("回复失败: %d %s", w.Code, w.Body)
+	}
+
+	conv, err := f.st.ConversationByChat(t.Context(), f.bridge.ID, 999)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest("GET", fmt.Sprintf("/conversations/%d", conv.ID), nil)
+	// 直接拿会话页需要登录，这里手动构造会话。
+	now := time.Now().Unix()
+	_ = f.st.CreateSession(t.Context(), secret.HashToken("sess"), now+3600, now)
+	req.AddCookie(&http.Cookie{Name: "mb_admin", Value: "sess"})
+	rec := httptest.NewRecorder()
+	f.admin.ServeHTTP(rec, req)
+	if rec.Code != 200 {
+		t.Fatalf("会话页应 200，实际 %d", rec.Code)
+	}
+	out := rec.Body.String()
+	if !strings.Contains(out, "你好，在吗") || !strings.Contains(out, "这是机器人的回答") {
+		t.Fatalf("会话页应同时包含收发消息，实际: %.300s", out)
 	}
 }
 
@@ -692,7 +749,7 @@ func TestPublicServesAdmin(t *testing.T) {
 		t.Fatalf("登录页内容异常: %.200s", w.Body.String())
 	}
 
-	for _, path := range []string{"/", "/bridges/new"} {
+	for _, path := range []string{"/", "/export", "/bridges/new"} {
 		w := f.do(t, "GET", path, "", nil)
 		if w.Code != http.StatusSeeOther {
 			t.Fatalf("公网 %s 未登录应 303，实际 %d", path, w.Code)
@@ -948,8 +1005,8 @@ func TestWebhookDropsUnknownSender(t *testing.T) {
 	if !strings.Contains(w.Body.String(), `"pending":0`) {
 		t.Fatalf("陌生人消息不该排队，实际 %s", w.Body)
 	}
-	if _, err := f.st.ConversationByChat(t.Context(), f.bridge.ID, 4242); err == nil {
-		t.Fatal("陌生人消息不该建会话")
+	if convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10); len(convs) != 0 {
+		t.Fatalf("陌生人消息不该建会话，实际 %d 个", len(convs))
 	}
 
 	// 后台要能看见"有人被挡了"和对方的 ID，否则填错 ID 时毫无线索。
@@ -984,8 +1041,8 @@ func TestEmptyAllowListRejectsEveryone(t *testing.T) {
 	if b.AllowedUserIDs != "" {
 		t.Fatalf("不该自动绑定任何人，实际 %q", b.AllowedUserIDs)
 	}
-	if _, err := f.st.ConversationByChat(t.Context(), f.bridge.ID, 999); err == nil {
-		t.Fatal("被拒消息不该建会话")
+	if convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10); len(convs) != 0 {
+		t.Fatalf("被拒消息不该建会话，实际 %d 个", len(convs))
 	}
 
 	// 管理员把 ID 填进去之后，同一条消息就能正常排队。
@@ -1181,7 +1238,7 @@ func TestBridgeDetailLayout(t *testing.T) {
 	}
 }
 
-// 首页桥列表显示名字、运行状态与待处理数，不显示机器人细节。
+// 首页的桥列表只留名字，仍然是链接。
 func TestDashboardBridgeListOnlyNames(t *testing.T) {
 	f := newFixture(t)
 	req := httptest.NewRequest("GET", "/", nil)
@@ -1192,9 +1249,9 @@ func TestDashboardBridgeListOnlyNames(t *testing.T) {
 	if !strings.Contains(body, `href="/bridges/1"`) || !strings.Contains(body, "演示桥") {
 		t.Fatalf("桥名应仍然可点: %.300s", body)
 	}
-	for _, unwanted := range []string{"@musebot", "待 Muse 处理"} {
+	for _, unwanted := range []string{"运行中", "@musebot", "webhook", "待 Muse 处理"} {
 		if strings.Contains(body, unwanted) {
-			t.Fatalf("桥列表不该出现 %q", unwanted)
+			t.Fatalf("桥列表只留名字，不该再出现 %q", unwanted)
 		}
 	}
 	if !strings.Contains(body, ">待处理<") {
@@ -1275,7 +1332,7 @@ func TestCreateBridgeRedirectsToDetail(t *testing.T) {
 func TestNoFooterAndFoldedPrompt(t *testing.T) {
 	f := newFixture(t)
 	cookie := f.adminCookie(t)
-	for _, path := range []string{"/", "/bridges/new", "/bridges/1", "/account"} {
+	for _, path := range []string{"/", "/bridges/new", "/bridges/1", "/export", "/account"} {
 		req := httptest.NewRequest("GET", path, nil)
 		req.AddCookie(cookie)
 		w := httptest.NewRecorder()
