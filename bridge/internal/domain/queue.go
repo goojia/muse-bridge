@@ -35,6 +35,8 @@ type ClaimedMessage struct {
 	IsReplyToBot bool   `json:"is_reply_to_bot"`
 	Attempts     int    `json:"attempts"`
 	CreatedAt    int64  `json:"created_at"`
+	// Media 是消息所带媒体的元数据，无媒体为 nil。
+	Media *MediaInfo `json:"media,omitempty"`
 }
 
 // Queue 是任务队列的状态机。
@@ -175,12 +177,13 @@ func (q *Queue) Claim(ctx context.Context, bridgeID int64, limit, leaseSeconds, 
 
 func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, error) {
 	var cm ClaimedMessage
+	var mediaJSON string
 	err := tx.QueryRowContext(ctx,
 		`SELECT j.id, j.message_id, j.attempts, j.lease_id, m.source,
 		        m.tg_message_id, COALESCE(m.sender_id,0), COALESCE(m.sender_name,''),
 		        m.text, m.content_kind, COALESCE(m.content_hint,''),
 		        COALESCE(m.reply_to_tg_id,0), m.created_at, m.is_mention, m.is_reply_to_bot,
-		        c.chat_id, c.chat_type, COALESCE(c.title,''), COALESCE(m.sender_username,'')
+		        c.chat_id, c.chat_type, COALESCE(c.title,''), COALESCE(m.sender_username,''), COALESCE(m.media_json,'')
 		   FROM jobs j
 		   JOIN messages m ON m.id = j.message_id
 		   JOIN conversations c ON c.id = m.conversation_id
@@ -189,7 +192,10 @@ func loadClaimed(ctx context.Context, tx *sql.Tx, jobID int64) (ClaimedMessage, 
 		&cm.TgMessageID, &cm.FromID, &cm.FromName,
 		&cm.Text, &cm.ContentKind, &cm.ContentHint,
 		&cm.ReplyToTgID, &cm.CreatedAt, &cm.IsMention, &cm.IsReplyToBot,
-		&cm.ChatID, &cm.ChatType, &cm.ChatTitle, &cm.FromUsername)
+		&cm.ChatID, &cm.ChatType, &cm.ChatTitle, &cm.FromUsername, &mediaJSON)
+	if err == nil {
+		cm.Media = ParseMedia(mediaJSON)
+	}
 	return cm, err
 }
 

@@ -1,13 +1,16 @@
 package server
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 
+	"muse-bridge/internal/domain"
 	"muse-bridge/internal/store"
 	"muse-bridge/internal/version"
 )
@@ -75,7 +78,7 @@ func (s *Server) handleMCP(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var req rpcRequest
-	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 256<<10))
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 72<<20))
 	if err := dec.Decode(&req); err != nil {
 		writeRPC(w, nil, nil, &rpcError{Code: -32700, Message: "parse error: " + err.Error()})
 		return
@@ -137,6 +140,7 @@ func mcpTools() []map[string]any {
 			"name": "send_message",
 			"description": "给 Muse 发送一条消息并等待回复。消息进入桥的任务队列，" +
 				"Muse 处理后回复直接返回给本次调用，不会发到 Telegram。" +
+				"可附带一份媒体（图片/视频/文件，base64）。" +
 				"wait_seconds 内没等到回复时返回 job_id，可用 get_reply 继续等。",
 			"inputSchema": map[string]any{
 				"type": "object",
@@ -151,8 +155,18 @@ func mcpTools() []map[string]any {
 						"minimum":     0,
 						"maximum":     mcpMaxWaitSeconds,
 					},
+					"media": map[string]any{
+						"type":        "object",
+						"description": "可选附件：图片/视频/文件，最大 50MB",
+						"properties": map[string]any{
+							"data":      map[string]any{"type": "string", "description": "文件内容的 base64"},
+							"mime_type": map[string]any{"type": "string", "description": "如 image/png、video/mp4、application/pdf"},
+							"filename":  map[string]any{"type": "string", "description": "文件名"},
+							"kind":      map[string]any{"type": "string", "description": "photo/video/document/audio/voice/animation，可空自动判断"},
+						},
+						"required": []string{"data"},
+					},
 				},
-				"required": []string{"text"},
 			},
 		},
 		{
@@ -194,16 +208,32 @@ func (s *Server) mcpCallTool(w http.ResponseWriter, r *http.Request, req *rpcReq
 		var args struct {
 			Text        string `json:"text"`
 			WaitSeconds *int   `json:"wait_seconds"`
+			Media       *struct {
+				Data     string `json:"data"`
+				MimeType string `json:"mime_type"`
+				Filename string `json:"filename"`
+				Kind     string `json:"kind"`
+			} `json:"media"`
 		}
-		if err := json.Unmarshal(params.Arguments, &args); err != nil || strings.TrimSpace(args.Text) == "" {
-			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "send_message 需要非空 text"})
+		if err := json.Unmarshal(params.Arguments, &args); err != nil ||
+			(strings.TrimSpace(args.Text) == "" && args.Media == nil) {
+			writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: "send_message 需要 text 或 media"})
 			return
 		}
 		wait := mcpDefaultWaitSeconds
 		if args.WaitSeconds != nil {
 			wait = *args.WaitSeconds
 		}
-		jobID, _, err := s.svc.IngestMCP(r.Context(), b, args.Text, s.svc.Now())
+		var media *domain.MediaInfo
+		if args.Media != nil {
+			m, err := s.saveMCPMedia(b, args.Media.Data, args.Media.MimeType, args.Media.Filename, args.Media.Kind)
+			if err != nil {
+				writeRPC(w, req.ID, nil, &rpcError{Code: -32602, Message: err.Error()})
+				return
+			}
+			media = m
+		}
+		jobID, _, err := s.svc.IngestMCPMedia(r.Context(), b, args.Text, media, s.svc.Now())
 		if err != nil {
 			s.mcpToolError(w, req, "消息入队失败: "+err.Error())
 			return
@@ -258,12 +288,20 @@ func (s *Server) mcpWaitReply(w http.ResponseWriter, r *http.Request, req *rpcRe
 		}
 
 		if job.McpReplyAt > 0 {
+			content := []map[string]any{{"type": "text", "text": job.McpReply}}
+			structured := map[string]any{
+				"job_id": jobID, "status": "done", "reply": job.McpReply,
+			}
+			if job.McpReplyMediaID > 0 {
+				if extra, pub := s.mcpReplyMediaContent(r, job.McpReplyMediaID); pub != nil {
+					structured["media"] = pub
+					content = append(content, extra...)
+				}
+			}
 			writeRPC(w, req.ID, map[string]any{
-				"content": []map[string]any{{"type": "text", "text": job.McpReply}},
-				"structuredContent": map[string]any{
-					"job_id": jobID, "status": "done", "reply": job.McpReply,
-				},
-				"isError": false,
+				"content":           content,
+				"structuredContent": structured,
+				"isError":           false,
 			}, nil)
 			return
 		}
@@ -301,4 +339,68 @@ func (s *Server) mcpWaitReply(w http.ResponseWriter, r *http.Request, req *rpcRe
 		case <-time.After(400 * time.Millisecond):
 		}
 	}
+}
+
+// saveMCPMedia 解码 MCP 附件并落盘，返回媒体元数据。
+func (s *Server) saveMCPMedia(b *store.Bridge, dataB64, mimeType, filename, kind string) (*domain.MediaInfo, error) {
+	data, err := base64.StdEncoding.DecodeString(strings.TrimSpace(dataB64))
+	if err != nil {
+		data, err = base64.RawStdEncoding.DecodeString(strings.TrimSpace(dataB64))
+		if err != nil {
+			return nil, fmt.Errorf("media.data 不是合法 base64")
+		}
+	}
+	if len(data) == 0 {
+		return nil, fmt.Errorf("media.data 为空")
+	}
+	if int64(len(data)) > domain.MaxUploadBytes {
+		return nil, fmt.Errorf("媒体超过 50MB 上限")
+	}
+	if kind == "" {
+		kind = domain.DetectMediaKind(mimeType, filename)
+	}
+	if !domain.ValidMediaKind(kind) {
+		return nil, fmt.Errorf("media.kind 只能是 photo/video/document/audio/voice/animation/video_note")
+	}
+	filename = domain.SanitizeFileName(filename)
+	if filename == "file" {
+		filename = domain.DefaultFileName(&domain.MediaInfo{Kind: kind, MimeType: mimeType}, 0)
+	}
+	path, err := s.svc.SaveMediaFile(b.ID, filename, data)
+	if err != nil {
+		return nil, err
+	}
+	return &domain.MediaInfo{
+		Kind: kind, FileName: filename, MimeType: mimeType,
+		FileSize: int64(len(data)), LocalPath: path,
+	}, nil
+}
+
+// mcpReplyMediaContent 把回复媒体做成 MCP content：图片/音频内联 base64，
+// 视频和文件给下载路径（structuredContent.media.download_path，带桥令牌取）。
+func (s *Server) mcpReplyMediaContent(r *http.Request, messageID int64) ([]map[string]any, map[string]any) {
+	mm, err := s.st.GetMessageMedia(r.Context(), messageID)
+	if err != nil {
+		return nil, nil
+	}
+	media := domain.ParseMedia(mm.MediaJSON)
+	if media == nil {
+		return nil, nil
+	}
+	pub := media.Public(messageID)
+	if media.LocalPath == "" || media.FileSize > 10<<20 {
+		return nil, pub
+	}
+	data, err := os.ReadFile(media.LocalPath)
+	if err != nil {
+		return nil, pub
+	}
+	encoded := base64.StdEncoding.EncodeToString(data)
+	switch {
+	case strings.HasPrefix(media.MimeType, "image/"):
+		return []map[string]any{{"type": "image", "data": encoded, "mimeType": media.MimeType}}, pub
+	case strings.HasPrefix(media.MimeType, "audio/"):
+		return []map[string]any{{"type": "audio", "data": encoded, "mimeType": media.MimeType}}, pub
+	}
+	return nil, pub
 }

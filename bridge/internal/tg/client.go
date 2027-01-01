@@ -7,9 +7,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -244,11 +247,63 @@ func (c *Client) GetUpdates(ctx context.Context, offset int64, timeoutSec int) (
 	return ups, nil
 }
 
-// SentMessage 是 sendMessage / editMessageText 的返回里我们会用到的字段。
+// SentMessage 是 sendMessage / editMessageText 等发送接口的返回里我们会用到的字段。
 type SentMessage struct {
 	MessageID int64 `json:"message_id"`
 	Chat      Chat  `json:"chat"`
 	Date      int64 `json:"date"`
+	// MediaFileID 是这条消息里媒体的 file_id（sendPhoto 等返回时提取，
+	// photo 取最大尺寸那张）。纯文本消息为空。以后想转发同一文件可直接用它。
+	MediaFileID string `json:"-"`
+}
+
+// UnmarshalJSON 在解基础字段的同时把媒体 file_id 摘出来。
+// 返回的 Message 结构字段很多，这里只借它的媒体部分，不整份存下来。
+func (s *SentMessage) UnmarshalJSON(data []byte) error {
+	type alias SentMessage
+	var raw struct {
+		alias
+		Photo     []PhotoSize `json:"photo"`
+		Video     *Video      `json:"video"`
+		Document  *Document   `json:"document"`
+		Audio     *Audio      `json:"audio"`
+		Voice     *Voice      `json:"voice"`
+		Animation *Animation  `json:"animation"`
+		VideoNote *VideoNote  `json:"video_note"`
+		Sticker   *Sticker    `json:"sticker"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	*s = SentMessage(raw.alias)
+	s.MediaFileID = mediaFileID(raw.Photo, raw.Video, raw.Document, raw.Audio,
+		raw.Voice, raw.Animation, raw.VideoNote, raw.Sticker)
+	return nil
+}
+
+// mediaFileID 从一条消息的媒体字段里取 file_id，任一非空即可。
+// photo 是多尺寸数组，取最后一张（最大尺寸）。
+func mediaFileID(photo []PhotoSize, video *Video, doc *Document, audio *Audio,
+	voice *Voice, anim *Animation, note *VideoNote, sticker *Sticker) string {
+	switch {
+	case len(photo) > 0:
+		return photo[len(photo)-1].FileID
+	case video != nil:
+		return video.FileID
+	case doc != nil:
+		return doc.FileID
+	case audio != nil:
+		return audio.FileID
+	case voice != nil:
+		return voice.FileID
+	case anim != nil:
+		return anim.FileID
+	case note != nil:
+		return note.FileID
+	case sticker != nil:
+		return sticker.FileID
+	}
+	return ""
 }
 
 // SendMessage 发文本。parseMode 为空表示纯文本。
@@ -302,6 +357,212 @@ func (c *Client) AnswerCallbackQuery(ctx context.Context, id, text string) error
 		"callback_query_id": id,
 		"text":              text,
 	}, nil)
+}
+
+// ---------- 媒体文件 ----------
+
+// FileInfo 是 getFile 的返回。FilePath 是下载用的相对路径，
+// 形如 "photos/file_1.jpg"，有效期至少 1 小时，过期重新 getFile 即可。
+type FileInfo struct {
+	FileID       string `json:"file_id"`
+	FileUniqueID string `json:"file_unique_id"`
+	FileSize     int64  `json:"file_size"`
+	FilePath     string `json:"file_path"`
+}
+
+// GetFile 用 file_id 换下载路径。Bot API 只能下载 20MB 以内的文件。
+func (c *Client) GetFile(ctx context.Context, fileID string) (*FileInfo, error) {
+	var info FileInfo
+	if err := c.Call(ctx, "getFile", map[string]any{"file_id": fileID}, &info); err != nil {
+		return nil, err
+	}
+	return &info, nil
+}
+
+// longHTTP 返回一个超时 5 分钟的 http.Client，复用工厂的连接池。
+//
+// factory.http 的超时是给普通 API 调用（35s，长轮询要等）准备的；
+// 上传下载几十 MB 的文件在慢网络上远不止这个时间，
+// 直接用它会在传到一半时被掐断。
+func (c *Client) longHTTP() *http.Client {
+	hc := *c.factory.http
+	hc.Timeout = 5 * time.Minute
+	return &hc
+}
+
+// DownloadFile 把 getFile 返回的 file_path 对应文件流式写到 w。
+//
+// limit > 0 时最多写 limit 字节，超限返回错误（已写入的部分由调用方丢弃）；
+// limit <= 0 表示不限。返回实际写入的字节数。
+// 下载地址里带 bot token，所有错误都过 redactToken，不能进日志。
+func (c *Client) DownloadFile(ctx context.Context, filePath string, w io.Writer, limit int64) (int64, error) {
+	endpoint := c.factory.baseURL + "/file/bot" + c.token + "/" + strings.TrimPrefix(filePath, "/")
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return 0, c.redactToken(err)
+	}
+	resp, err := c.longHTTP().Do(req)
+	if err != nil {
+		return 0, fmt.Errorf("下载 telegram 文件失败: %w", c.redactToken(err))
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		// 错误时 Telegram 可能回 JSON 描述，也可能只回状态码，两种都带上。
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
+		desc := truncate(strings.TrimSpace(string(raw)), 200)
+		var ar apiResp
+		if json.Unmarshal(raw, &ar) == nil && ar.Description != "" {
+			desc = ar.Description
+		}
+		code := ar.ErrorCode
+		if code == 0 {
+			code = resp.StatusCode
+		}
+		return 0, &APIError{Method: "downloadFile", Code: code,
+			HTTPStatus: resp.StatusCode, Description: desc,
+			RetryAfter: ar.Parameters.RetryAfter}
+	}
+	if limit > 0 && resp.ContentLength > limit {
+		return 0, fmt.Errorf("文件大小 %d 超过上限 %d", resp.ContentLength, limit)
+	}
+	src := io.Reader(resp.Body)
+	if limit > 0 {
+		// 多读 1 字节用来判断是否超限：正好 limit 字节是合法的。
+		src = io.LimitReader(resp.Body, limit+1)
+	}
+	n, err := io.Copy(w, src)
+	if err != nil {
+		return n, c.redactToken(err)
+	}
+	if limit > 0 && n > limit {
+		return n, fmt.Errorf("文件大小超过上限 %d", limit)
+	}
+	return n, nil
+}
+
+// mediaMethods 把媒体 kind 映射到 Bot API 方法名和 multipart 文件字段名。
+var mediaMethods = map[string]struct{ method, field string }{
+	"photo":      {"sendPhoto", "photo"},
+	"video":      {"sendVideo", "video"},
+	"document":   {"sendDocument", "document"},
+	"audio":      {"sendAudio", "audio"},
+	"voice":      {"sendVoice", "voice"},
+	"animation":  {"sendAnimation", "animation"},
+	"video_note": {"sendVideoNote", "video_note"},
+}
+
+// SendMedia 以 multipart 上传发送媒体。
+//
+// kind: photo|video|document|audio|voice|animation|video_note。
+// caption 可空；replyTo>0 时带 reply_parameters；parseMode 非空时带
+// parse_mode（作用于 caption）。video_note 不支持 caption，传了也忽略。
+// 返回的 SentMessage.MediaFileID 尽量填 Telegram 返回消息里对应媒体的 file_id。
+//
+// 数据走 io.Pipe 流式上传，不整份读进内存：文件可能有几十 MB。
+func (c *Client) SendMedia(ctx context.Context, chatID int64, kind, filename, mimeType string,
+	data io.Reader, caption string, replyTo int64, parseMode string) (*SentMessage, error) {
+	mm, ok := mediaMethods[kind]
+	if !ok {
+		return nil, fmt.Errorf("不支持的媒体类型 %q", kind)
+	}
+	if filename == "" {
+		filename = "file"
+	}
+	if mimeType == "" {
+		mimeType = "application/octet-stream"
+	}
+
+	pr, pw := io.Pipe()
+	mw := multipart.NewWriter(pw)
+	go func() {
+		err := writeMediaParts(mw, chatID, kind, mm.field, filename, mimeType,
+			data, caption, replyTo, parseMode)
+		if cerr := mw.Close(); err == nil {
+			err = cerr
+		}
+		// 写入端出错时让读端（http transport）也拿到这个错误，
+		// 否则请求会拿着半截 multipart 发出去，报错还对不上原因。
+		_ = pw.CloseWithError(err)
+	}()
+
+	endpoint := c.factory.baseURL + "/bot" + c.token + "/" + mm.method
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, pr)
+	if err != nil {
+		_ = pr.Close()
+		return nil, c.redactToken(err)
+	}
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := c.longHTTP().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("请求 telegram 失败: %w", c.redactToken(err))
+	}
+	defer resp.Body.Close()
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return nil, c.redactToken(err)
+	}
+	var ar apiResp
+	if err := json.Unmarshal(raw, &ar); err != nil {
+		return nil, &APIError{Method: mm.method, HTTPStatus: resp.StatusCode,
+			Description: "响应不是 JSON: " + truncate(string(raw), 200)}
+	}
+	if !ar.OK {
+		code := ar.ErrorCode
+		if code == 0 {
+			code = resp.StatusCode
+		}
+		return nil, &APIError{Method: mm.method, Code: code, HTTPStatus: resp.StatusCode,
+			Description: ar.Description, RetryAfter: ar.Parameters.RetryAfter}
+	}
+	var out SentMessage
+	if len(ar.Result) > 0 {
+		if err := json.Unmarshal(ar.Result, &out); err != nil {
+			return nil, fmt.Errorf("解析 %s 返回失败: %w", mm.method, err)
+		}
+	}
+	return &out, nil
+}
+
+// writeMediaParts 把 SendMedia 的字段和文件写进 multipart。
+// 文件部分最后写：前面的普通字段都很小，先写完服务器能更早知道参数。
+func writeMediaParts(mw *multipart.Writer, chatID int64, kind, field, filename, mimeType string,
+	data io.Reader, caption string, replyTo int64, parseMode string) error {
+	if err := mw.WriteField("chat_id", strconv.FormatInt(chatID, 10)); err != nil {
+		return err
+	}
+	// sendVideoNote 没有 caption 参数，带上只会被拒或忽略，干脆不发。
+	if caption != "" && kind != "video_note" {
+		if err := mw.WriteField("caption", caption); err != nil {
+			return err
+		}
+		if parseMode != "" {
+			if err := mw.WriteField("parse_mode", parseMode); err != nil {
+				return err
+			}
+		}
+	}
+	if replyTo > 0 {
+		reply, _ := json.Marshal(map[string]any{
+			"message_id":                  replyTo,
+			"allow_sending_without_reply": true,
+		})
+		if err := mw.WriteField("reply_parameters", string(reply)); err != nil {
+			return err
+		}
+	}
+	// 文件名里的引号和换行会破坏 multipart 头，换掉而不是报错：
+	// 文件名是展示用的，不值得为它让整条消息发不出去。
+	safeName := strings.NewReplacer(`"`, "'", "\r", "", "\n", "").Replace(filename)
+	header := make(textproto.MIMEHeader)
+	header.Set("Content-Disposition",
+		fmt.Sprintf(`form-data; name="%s"; filename="%s"`, field, safeName))
+	header.Set("Content-Type", mimeType)
+	part, err := mw.CreatePart(header)
+	if err != nil {
+		return err
+	}
+	_, err = io.Copy(part, data)
+	return err
 }
 
 // IsPermanent 判断错误是否不该重试。

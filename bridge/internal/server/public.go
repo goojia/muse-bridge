@@ -51,6 +51,10 @@ func (s *Server) registerPublic(mux *http.ServeMux) {
 	// v2 新增：回复经桥转发，既拿到完整出站记录，也让 Muse 永远看不到 bot token。
 	mux.HandleFunc("POST /reply", s.withBridge(s.handleReply))
 
+	// 媒体：下载入站媒体本体（按需从 Telegram 拉取并缓存）、上传发送媒体。
+	mux.HandleFunc("GET /media/{id}", s.withBridge(s.handleMediaDownload))
+	mux.HandleFunc("POST /reply-media", s.withBridge(s.handleReplyMedia))
+
 	// MCP 入口：外部 MCP 客户端用桥令牌给 Muse 发消息，回复直达调用方。
 	mux.HandleFunc("POST /mcp", s.withBridge(s.handleMCP))
 	mux.HandleFunc("GET /mcp", s.withBridge(s.handleMCPGet))
@@ -174,7 +178,7 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 	}
 
 	for _, m := range msgs {
-		out = append(out, map[string]any{
+		msg := map[string]any{
 			"id":                  m.JobID,
 			"source":              m.Source,
 			"message_id":          m.TgMessageID,
@@ -195,7 +199,11 @@ func (s *Server) handlePoll(w http.ResponseWriter, r *http.Request) {
 			// v2 在每条消息上也放一份 lease_id，
 			// 避免两批消息混在一个数组里时 ack 用错租约。
 			"lease_id": m.LeaseID,
-		})
+		}
+		if m.Media != nil {
+			msg["media"] = m.Media.Public(m.MessageID)
+		}
+		out = append(out, msg)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"ok":       true,

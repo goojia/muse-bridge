@@ -184,6 +184,8 @@ Muse 用 `Authorization: Bearer <桥令牌>` 调用。
 | POST | `/extend` | `{id, lease_id, lease_seconds}` 续租 |
 | GET | `/stats` | 状态分布 + 最近死信 |
 | POST | `/reply` | `{id, lease_id, text, mode:draft\|final, parse_mode}`，默认自动 ack |
+| GET | `/media/{消息id}` | 下载消息所带媒体本体（图片/视频/文件），首次从 Telegram 拉取并缓存 |
+| POST | `/reply-media` | multipart 上传发送媒体：`file` + `id`/`lease_id`（回复）或 `chat_id`（主动发），可选 `caption`、`kind` |
 
 `/poll` 返回的每条消息都带自己的 `lease_id`，避免两批消息混在一起时 ack 用错租约。
 
@@ -203,6 +205,26 @@ agent 都会被叫醒，醒来 `poll` 却只领得到自己那座桥的消息，
 每条认领到的消息带 `source` 字段：`telegram` 或 `mcp`（见下节）。
 MCP 来的消息处理方式完全一样，只是回复不发 Telegram，而是直接回给 MCP 调用方。
 
+## 图片、视频与文件
+
+收发都支持，类型覆盖图片、视频、文件、音频、语音、动图、视频消息、贴纸。
+
+**接收**：用户发的媒体照常入库排队，`/poll` 的每条消息多一个 `media` 字段
+（`kind`、`file_name`、`mime_type`、`file_size`、宽高/时长、`download_path`）。
+带令牌 `GET download_path` 拿到文件本体：桥第一次被请求时才去 Telegram 下载
+并缓存到数据目录的 `media/` 下，之后直接发缓存——webhook 入库不被下载拖慢，
+没人看的媒体也不占盘。相册（media group）每张图一条消息，带同一个 `media_group_id`。
+Telegram 机器人下载上限 20MB，超过的 `downloadable` 为 false，只能看配文和文件名。
+
+**发送**：`POST /reply-media` 以 multipart 上传，桥按类型调
+`sendPhoto` / `sendVideo` / `sendDocument` / `sendAudio` / `sendVoice` / `sendAnimation`，
+出站流水和文本一样进记录，后台会话页能点开看。`kind` 可空自动判断，
+传 `document` 表示原样发文件不压缩。图片上限 10MB，其他文件 50MB（Telegram 的限制）。
+回复 MCP 来源的任务时同样用这个接口，文件不经 Telegram，图片/音频内联回给 MCP 调用方，
+视频和文件给下载路径。
+
+**清理**：媒体文件跟随消息的保留策略，归档清理删消息时一并删本地媒体文件。
+
 ## MCP 入口
 
 外部 MCP 客户端（另一个 AI、脚本、自动化工具）可以直接给 Muse 发消息并同步等回复，
@@ -213,7 +235,7 @@ MCP 来的消息处理方式完全一样，只是回复不发 Telegram，而是�
 
 | 工具 | 参数 | 说明 |
 |---|---|---|
-| `send_message` | `text`，`wait_seconds`（默认 120，最大 600） | 消息进同一条租约队列，阻塞等 Muse 回复后直接返回；超时返回 `job_id` |
+| `send_message` | `text`，`wait_seconds`（默认 120，最大 600），`media`（可选，base64 附件） | 消息进同一条租约队列，阻塞等 Muse 回复后直接返回；超时返回 `job_id` |
 | `get_reply` | `job_id`，`wait_seconds`（默认 0） | 按 `job_id` 查状态/回复，可继续阻塞等 |
 
 ```bash
@@ -373,7 +395,7 @@ PUT / DELETE / PROPFIND 三件事。
 
 - **群聊记录是否完整取决于 Telegram 的 privacy mode**。bot 默认只收到 @ 它的消息；要完整记录得去 BotFather 执行 `/setprivacy` → Disable。
 - **记录从建桥开始**，历史消息 Telegram 不补发。
-- 只转发文本。图片/语音/文件记录元信息（`content_hint`），不下载内容。
+- 媒体下载受 Telegram 机器人 20MB 上限约束，更大的文件只能看到元信息；发送图片 10MB、其他文件 50MB 上限。
 - 桥是回复路径上的单点。它挂了就发不出去——换来的是完整记录和 token 不外流。
 
 ## 仓库结构

@@ -24,6 +24,8 @@ type Service struct {
 	TG     *tg.Factory
 	Now    func() int64
 	Public string // 形如 https://bridge.example.com，用于拼 webhook 地址
+	// MediaDir 是媒体文件落盘目录（下载缓存、MCP 上传、Muse 发出的文件）。
+	MediaDir string
 
 	blocked *blockedLog
 }
@@ -115,7 +117,7 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 		Text:           text,
 		ContentKind:    kind,
 		ContentHint:    hint,
-		MediaJSON:      mediaJSON(m),
+		MediaJSON:      mediaFromTelegram(m).Marshal(),
 		UpdateID:       up.UpdateID,
 		IsMention:      verdict.IsMention,
 		IsReplyToBot:   verdict.IsReplyToBot,
@@ -148,6 +150,17 @@ func (s *Service) IngestUpdate(ctx context.Context, b *store.Bridge, up *tg.Upda
 // 而是写回任务本身，由 MCP 调用方等着取走（见 SendReply 的 MCP 分支）。
 // 会话用 chat_id=0 的固定「MCP」会话，后台记录页里能看到完整往来。
 func (s *Service) IngestMCP(ctx context.Context, b *store.Bridge, text string, now int64) (jobID, messageID int64, err error) {
+	return s.IngestMCPMedia(ctx, b, text, nil, now)
+}
+
+// IngestMCPMedia 同 IngestMCP，但消息可带一份媒体（文件已落盘，media.LocalPath 指向它）。
+func (s *Service) IngestMCPMedia(ctx context.Context, b *store.Bridge, text string, media *MediaInfo, now int64) (jobID, messageID int64, err error) {
+	kind := "text"
+	hint := ""
+	if media != nil {
+		kind = media.Kind
+		hint = mediaHint(media, text)
+	}
 	in := &store.Inbound{
 		BridgeID:    b.ID,
 		ChatID:      0,
@@ -157,13 +170,35 @@ func (s *Service) IngestMCP(ctx context.Context, b *store.Bridge, text string, n
 		Source:      "mcp",
 		SenderName:  "mcp",
 		Text:        text,
-		ContentKind: "text",
+		ContentKind: kind,
+		ContentHint: hint,
+		MediaJSON:   media.Marshal(),
 		NeedsReply:  true,
 		ReplyReason: "mcp",
 		CreatedAt:   now,
 	}
 	messageID, jobID, _, err = s.Store.IngestInbound(ctx, in, now)
 	return jobID, messageID, err
+}
+
+// mediaHint 给带媒体的消息拼一句可读描述，和 Telegram 那边的 hint 风格一致。
+func mediaHint(m *MediaInfo, caption string) string {
+	label := map[string]string{
+		"photo": "[图片]", "video": "[视频]", "document": "[文件]",
+		"audio": "[音频]", "voice": "[语音]", "animation": "[动图]",
+		"video_note": "[视频消息]", "sticker": "[贴纸]",
+	}[m.Kind]
+	if label == "" {
+		label = "[媒体]"
+	}
+	hint := label
+	if m.FileName != "" {
+		hint += " " + m.FileName
+	}
+	if caption != "" {
+		hint += "，配文：" + caption
+	}
+	return hint
 }
 
 // ReplyResult 是一次回复的结果。
@@ -481,36 +516,6 @@ func senderUsername(m *tg.Message) string {
 		return ""
 	}
 	return m.From.Username
-}
-
-// mediaJSON 只保留文件 id 与尺寸这类有用信息，不存整个原始更新——
-// 1GB 的盘经不起把每条 update 原文都存一遍。
-func mediaJSON(m *tg.Message) string {
-	payload := map[string]any{}
-	if len(m.Photo) > 0 {
-		big := m.Photo[len(m.Photo)-1]
-		payload["photo"] = map[string]any{"file_id": big.FileID, "width": big.Width, "height": big.Height}
-	}
-	if m.Voice != nil {
-		payload["voice"] = map[string]any{"file_id": m.Voice.FileID, "duration": m.Voice.Duration}
-	}
-	if m.Audio != nil {
-		payload["audio"] = map[string]any{"file_id": m.Audio.FileID, "duration": m.Audio.Duration, "title": m.Audio.Title}
-	}
-	if m.Video != nil {
-		payload["video"] = map[string]any{"file_id": m.Video.FileID, "duration": m.Video.Duration}
-	}
-	if m.Document != nil {
-		payload["document"] = map[string]any{"file_id": m.Document.FileID, "file_name": m.Document.FileName}
-	}
-	if m.Sticker != nil {
-		payload["sticker"] = map[string]any{"file_id": m.Sticker.FileID, "emoji": m.Sticker.Emoji}
-	}
-	if len(payload) == 0 {
-		return ""
-	}
-	b, _ := json.Marshal(payload)
-	return string(b)
 }
 
 // normalizeLegacyMarkdown 把标准 Markdown 的强调写法压成 Telegram 老式 Markdown。

@@ -106,6 +106,8 @@ CREATE TABLE IF NOT EXISTS jobs (
   -- MCP 来源任务的回复文本（draft 阶段是中间稿，final 后 mcp_reply_at 置位）。
   mcp_reply     TEXT,
   mcp_reply_at  INTEGER NOT NULL DEFAULT 0,
+  -- MCP 回复带媒体时，指向那条出站消息（媒体文件信息在它的 media_json 里）。
+  mcp_reply_media_id INTEGER NOT NULL DEFAULT 0,
   last_error    TEXT,
   created_at    INTEGER NOT NULL,
   updated_at    INTEGER NOT NULL

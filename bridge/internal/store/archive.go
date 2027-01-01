@@ -3,7 +3,9 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"fmt"
+	"os"
 	"time"
 
 	"muse-bridge/internal/archive"
@@ -176,6 +178,26 @@ func (s *Store) PurgeDay(ctx context.Context, day string, loc *time.Location) (i
 		return 0, fmt.Errorf("日期格式错误: %w", err)
 	}
 	end := start.AddDate(0, 0, 1)
+	// 先收集这天消息的本地媒体文件，删完消息再删文件：
+	// 只删数据库行会让 media/ 目录里的图片视频越积越多，保留天数就形同虚设。
+	var mediaFiles []string
+	if rows, qerr := s.db.QueryContext(ctx,
+		`SELECT COALESCE(media_json,'') FROM messages
+		  WHERE created_at>=? AND created_at<? AND media_json IS NOT NULL`,
+		start.Unix(), end.Unix()); qerr == nil {
+		for rows.Next() {
+			var raw string
+			if rows.Scan(&raw) == nil {
+				var mj struct {
+					LocalPath string `json:"local_path"`
+				}
+				if json.Unmarshal([]byte(raw), &mj) == nil && mj.LocalPath != "" {
+					mediaFiles = append(mediaFiles, mj.LocalPath)
+				}
+			}
+		}
+		rows.Close()
+	}
 	var n int
 	err = s.Tx(ctx, func(tx *sql.Tx) error {
 		// 先删 jobs（外键指向 messages），再删 messages。
@@ -195,6 +217,11 @@ func (s *Store) PurgeDay(ctx context.Context, day string, loc *time.Location) (i
 		n = int(c)
 		return nil
 	})
+	if err == nil {
+		for _, f := range mediaFiles {
+			_ = os.Remove(f)
+		}
+	}
 	return n, err
 }
 

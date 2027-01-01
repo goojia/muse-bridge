@@ -21,6 +21,7 @@
       {{- /* 正文单独包一层：白空格预留在 .body 上，模板里的缩进和换行
              就不会被当成空行渲染出来（以前每条气泡顶上都有好几行空白）。 */ -}}
       <div class="body">{{if .Text}}{{.Text}}{{else}}<span style="color:var(--muted)">{{if .ContentHint}}{{.ContentHint}}{{else}}[{{.ContentKind}}]{{end}}</span>{{end}}</div>
+      {{if .MediaJSON}}<div style="margin-top:6px"><a href="/admin-media/{{.ID}}" target="_blank" rel="noopener">查看/下载媒体（{{.ContentKind}}）</a></div>{{end}}
     </div>
     {{end}}
   </div>

@@ -131,6 +131,66 @@ func (s *Store) InsertOutboundMCP(ctx context.Context, bridgeID, convID int64,
 		text, "text", "", "", "mcp", "muse", now)
 }
 
+// InsertOutboundMedia 记录一条带媒体的出站消息，mediaJSON 描述文件本体。
+func (s *Store) InsertOutboundMedia(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	caption, kind, mediaJSON, source string, now int64) (int64, error) {
+	sender := "bot"
+	if source == "mcp" {
+		sender = "muse"
+	}
+	return s.insertOutboundMedia(ctx, bridgeID, convID, tgMessageID, replyTo,
+		caption, kind, mediaJSON, source, sender, now)
+}
+
+func (s *Store) insertOutboundMedia(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
+	caption, kind, mediaJSON, source, senderName string, now int64) (int64, error) {
+	res, err := s.db.ExecContext(ctx,
+		`INSERT INTO messages (bridge_id, conversation_id, direction, source, tg_message_id, reply_to_tg_id,
+		                       sender_name, text, content_kind, media_json, created_at)
+		 VALUES (?,?,'out',?,?,?,?,?,?,?,?)`,
+		bridgeID, convID, source, nullInt(tgMessageID), nullInt(replyTo),
+		senderName, caption, kind, nullStr(mediaJSON), now)
+	if err != nil {
+		return 0, err
+	}
+	_, _ = s.db.ExecContext(ctx,
+		`UPDATE conversations SET last_message_at=? WHERE id=?`, now, convID)
+	return res.LastInsertId()
+}
+
+// MessageMedia 是按消息 id 取媒体所需的最小信息。
+type MessageMedia struct {
+	MessageID int64
+	BridgeID  int64
+	Direction string
+	Source    string
+	Kind      string
+	MediaJSON string
+}
+
+// GetMessageMedia 按消息 id 取媒体信息。
+func (s *Store) GetMessageMedia(ctx context.Context, messageID int64) (*MessageMedia, error) {
+	var m MessageMedia
+	err := s.db.QueryRowContext(ctx,
+		`SELECT id, bridge_id, direction, source, content_kind, COALESCE(media_json,'')
+		   FROM messages WHERE id=?`, messageID).Scan(
+		&m.MessageID, &m.BridgeID, &m.Direction, &m.Source, &m.Kind, &m.MediaJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &m, nil
+}
+
+// UpdateMessageMedia 回写 media_json（下载缓存落盘后记 local_path 用）。
+func (s *Store) UpdateMessageMedia(ctx context.Context, messageID int64, mediaJSON string) error {
+	_, err := s.db.ExecContext(ctx,
+		`UPDATE messages SET media_json=? WHERE id=?`, mediaJSON, messageID)
+	return err
+}
+
 func (s *Store) insertOutbound(ctx context.Context, bridgeID, convID, tgMessageID, replyTo int64,
 	text, kind, partsJSON, idempotencyKey, source, senderName string, now int64) (int64, error) {
 	res, err := s.db.ExecContext(ctx,
@@ -230,6 +290,7 @@ type MessageRow struct {
 	JobStatus      string
 	JobAttempts    int
 	LastError      string
+	MediaJSON      string
 }
 
 // ListMessages 按会话翻页，beforeID=0 表示最新一页。
@@ -240,7 +301,7 @@ func (s *Store) ListMessages(ctx context.Context, convID, beforeID int64, limit 
 	q := `SELECT m.id, m.direction, COALESCE(m.tg_message_id,0), COALESCE(m.reply_to_tg_id,0),
 	             COALESCE(m.sender_name,''), COALESCE(m.sender_username,''), m.text,
 	             m.content_kind, COALESCE(m.content_hint,''), m.created_at,
-	             COALESCE(j.status,''), COALESCE(j.attempts,0), COALESCE(j.last_error,'')
+	             COALESCE(j.status,''), COALESCE(j.attempts,0), COALESCE(j.last_error,''), COALESCE(m.media_json,'')
 	        FROM messages m LEFT JOIN jobs j ON j.message_id=m.id
 	       WHERE m.conversation_id=?`
 	args := []any{convID}
@@ -261,7 +322,7 @@ func (s *Store) ListMessages(ctx context.Context, convID, beforeID int64, limit 
 		var m MessageRow
 		if err := rows.Scan(&m.ID, &m.Direction, &m.TgMessageID, &m.ReplyToTgID,
 			&m.SenderName, &m.SenderUsername, &m.Text, &m.ContentKind, &m.ContentHint,
-			&m.CreatedAt, &m.JobStatus, &m.JobAttempts, &m.LastError); err != nil {
+			&m.CreatedAt, &m.JobStatus, &m.JobAttempts, &m.LastError, &m.MediaJSON); err != nil {
 			return nil, err
 		}
 		out = append(out, &m)

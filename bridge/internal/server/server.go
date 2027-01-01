@@ -37,6 +37,9 @@ type Server struct {
 
 // New 构造 Server。
 func New(cfg *config.Config, svc *domain.Service, st *store.Store) *Server {
+	if svc.MediaDir == "" {
+		svc.MediaDir = cfg.MediaDir()
+	}
 	return &Server{cfg: cfg, svc: svc, st: st}
 }
 

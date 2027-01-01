@@ -73,6 +73,7 @@ func (s *Server) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("GET /bridges/{id}/delete", s.withAdmin(s.handleDeleteConfirm))
 
 	mux.HandleFunc("GET /conversations/{id}", s.withAdmin(s.handleConversation))
+	mux.HandleFunc("GET /admin-media/{id}", s.withAdmin(s.handleAdminMediaDownload))
 	mux.HandleFunc("GET /export", s.withAdmin(s.handleExportPage))
 	mux.HandleFunc("POST /jobs/{id}/replay", s.withAdmin(s.handleReplay))
 
@@ -737,6 +738,8 @@ func onboardPrompt(base, slug string) string {
 - GET {hook} → {"ok":true,"pending":N}，N 是这座桥的待处理消息数；
 - GET /poll?limit=5&lease_seconds=180 → 认领待处理消息，返回 {"ok":true,"lease_id":"...","messages":[...]}。每条消息有 id、lease_id、source，以及消息文本、发送者、chat_id 等字段；source 为 mcp 的消息来自 MCP 调用方，回复会直接回给它，处理方式不变；返回空数组表示当前没有可认领的消息，直接结束这一轮；lease_seconds 要够覆盖你的思考时间，默认 180 秒，范围 30–900；
 - POST /reply {"id":1,"lease_id":"...","text":"...","mode":"final"} → 发出回复。mode 只能是 draft 或 final，省略按 final 处理：draft 先占位、后续编辑同一条，适合边想边发；final 是定稿。桥会自动分段、退避重试并 ack，发完不用再调 ack；
+- 媒体：消息带图片/视频/文件时，poll 的每条消息多一个 media 字段（kind、file_name、mime_type、file_size、download_path）。带令牌 GET download_path 就能拿到文件本体，保存到本地再查看；downloadable 为 false 表示文件太大桥取不到（超过 20MB），只能根据配文和文件名回应；
+- POST /reply-media（multipart/form-data）→ 发送图片/视频/文件。字段：file（文件本体）、id、lease_id、caption（可选配文）、kind（可空自动判断；document 表示原样发文件不压缩）。发送即定稿并自动 ack。不回复、主动发到某个会话时，把 id/lease_id 换成 chat_id。图片上限 10MB，其他文件 50MB；
 - POST /ack {"ids":[1],"lease_id":"..."} → 不回复，直接完成；
 - POST /fail {"id":1,"lease_id":"...","error":"..."} → 没能完成，让桥稍后重投；超过上限进死信，后台可重放；
 - POST /extend {"id":1,"lease_id":"...","lease_seconds":180} → 续租，lease_seconds 同样 30–900。处理时间可能超过租约时先续租，否则过期会被重新投递，导致重复回复；

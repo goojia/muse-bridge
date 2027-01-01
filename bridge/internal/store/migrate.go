@@ -55,6 +55,9 @@ func (s *Store) migrate(ctx context.Context) error {
 	if err := s.addColumn(ctx, "jobs", "mcp_reply_at", `INTEGER NOT NULL DEFAULT 0`); err != nil {
 		return err
 	}
+	if err := s.addColumn(ctx, "jobs", "mcp_reply_media_id", `INTEGER NOT NULL DEFAULT 0`); err != nil {
+		return err
+	}
 	return nil
 }
 

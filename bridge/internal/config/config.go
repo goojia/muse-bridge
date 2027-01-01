@@ -64,6 +64,9 @@ func (c *Config) DBPath() string { return filepath.Join(c.DataDir, "bridge.db") 
 // CertDir 返回 autocert 的证书缓存目录。
 func (c *Config) CertDir() string { return filepath.Join(c.DataDir, "certs") }
 
+// MediaDir 放下载缓存与上传的媒体文件（图片/视频/文件本体不进数据库）。
+func (c *Config) MediaDir() string { return filepath.Join(c.DataDir, "media") }
+
 // Host 返回 PublicURL 的主机名，供 autocert 白名单使用。
 func (c *Config) Host() string {
 	u := strings.TrimPrefix(strings.TrimPrefix(c.PublicURL, "https://"), "http://")

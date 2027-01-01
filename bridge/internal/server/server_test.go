@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -30,6 +32,10 @@ type fakeTG struct {
 	nextID  int64
 	sent    []string
 	editLog []string
+	// mediaSent 记录 sendPhoto 等媒体发送：方法:文件名:配文
+	mediaSent []string
+	// files 是可下载的假文件：file_path -> 内容
+	files map[string][]byte
 }
 
 // count 返回某个方法被调用的次数，用来断言 typing 之类的副作用。
@@ -48,6 +54,23 @@ func (f *fakeTG) count(method string) int {
 func (f *fakeTG) handler() http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		path := r.URL.Path
+		// 文件下载：/file/bot<token>/<file_path>
+		if strings.HasPrefix(path, "/file/bot") {
+			rest := strings.TrimPrefix(path, "/file/bot")
+			if i := strings.Index(rest, "/"); i >= 0 {
+				filePath := rest[i+1:]
+				f.mu.Lock()
+				data, ok := f.files[filePath]
+				f.calls = append(f.calls, "downloadFile")
+				f.mu.Unlock()
+				if !ok {
+					http.NotFound(w, r)
+					return
+				}
+				_, _ = w.Write(data)
+				return
+			}
+		}
 		parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
 		method := ""
 		if len(parts) >= 2 {
@@ -83,6 +106,36 @@ func (f *fakeTG) handler() http.Handler {
 			f.editLog = append(f.editLog, payload.Text)
 			f.mu.Unlock()
 			fmt.Fprint(w, `{"ok":true,"result":{"message_id":1,"chat":{"id":1,"type":"private"},"date":0}}`)
+		case "getFile":
+			var payload struct {
+				FileID string `json:"file_id"`
+			}
+			_ = json.Unmarshal(body, &payload)
+			filePath := "photos/" + payload.FileID + ".jpg"
+			f.mu.Lock()
+			size := int64(len(f.files[filePath]))
+			f.mu.Unlock()
+			fmt.Fprintf(w, `{"ok":true,"result":{"file_id":%q,"file_unique_id":"u-%s","file_size":%d,"file_path":%q}}`,
+				payload.FileID, payload.FileID, size, filePath)
+		case "sendPhoto", "sendVideo", "sendDocument", "sendAudio", "sendVoice", "sendAnimation", "sendVideoNote":
+			// body 已被读走，用 bytes 重新解析 multipart。
+			filename, caption := parseFakeMultipart(r, body)
+			f.mu.Lock()
+			f.nextID++
+			id := f.nextID
+			f.mediaSent = append(f.mediaSent, method+":"+filename+":"+caption)
+			f.mu.Unlock()
+			field := map[string]string{
+				"sendPhoto": "photo", "sendVideo": "video", "sendDocument": "document",
+				"sendAudio": "audio", "sendVoice": "voice", "sendAnimation": "animation",
+				"sendVideoNote": "video_note",
+			}[method]
+			mediaJSON := fmt.Sprintf(`{"file_id":"sent-%s"}`, method)
+			if field == "photo" {
+				mediaJSON = `[{"file_id":"sent-photo-small"},{"file_id":"sent-photo"}]`
+			}
+			fmt.Fprintf(w, `{"ok":true,"result":{"message_id":%d,"chat":{"id":1,"type":"private"},"date":0,%q:%s}}`,
+				id, field, mediaJSON)
 		default:
 			fmt.Fprint(w, `{"ok":true,"result":true}`)
 		}
@@ -1487,5 +1540,27 @@ func TestFirstRunSetupFlow(t *testing.T) {
 	}
 	if login("alice", "wrongpass") != http.StatusOK {
 		t.Fatal("错误密码不该登录成功")
+	}
+}
+
+// parseFakeMultipart 从已读走的 body 里解析 multipart 的文件名与 caption。
+func parseFakeMultipart(r *http.Request, body []byte) (filename, caption string) {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		return "", ""
+	}
+	mr := multipart.NewReader(bytes.NewReader(body), params["boundary"])
+	for {
+		part, err := mr.NextPart()
+		if err != nil {
+			return filename, caption
+		}
+		data, _ := io.ReadAll(part)
+		if part.FileName() != "" {
+			filename = part.FileName()
+		}
+		if part.FormName() == "caption" {
+			caption = string(data)
+		}
 	}
 }
