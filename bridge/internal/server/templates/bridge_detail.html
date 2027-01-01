@@ -72,16 +72,42 @@
   <div class="empty" style="padding:8px 0">还没有令牌，Muse 现在无法接入。点「轮转令牌」生成一枚。</div>
   {{end}}
 
-  <div class="copyhead">
-    <p class="lbl">③ MCP 入口（给外部工具发消息用）</p>
-  </div>
-  <p class="sub" style="margin:0">
-    MCP 客户端连 <code>{{.Data.MCPURL}}</code>（Streamable HTTP），
-    鉴权用上面的桥令牌：<code>Authorization: Bearer &lt;桥令牌&gt;</code>。
-    工具 <code>send_message</code> 把消息发给 Muse 并同步等回复，
-    回复直接回给 MCP 调用方，不经过 Telegram；等太久可用返回的
-    <code>job_id</code> 调 <code>get_reply</code> 继续等。
+</div>
+
+<div class="card" style="border-color:#bfd3ff">
+  <h2>接入 MCP</h2>
+  <p class="sub" style="margin:0 0 4px">
+    给外部 AI 或工具用：连上 <code>{{.Data.MCPURL}}</code>（Streamable HTTP）就能给 Muse 发消息并同步等回复，
+    回复直接回给调用方，不经过 Telegram。同样分两段复制，提示词不含令牌。
   </p>
+
+  <div class="copyhead first">
+    <p class="lbl">① MCP 接入提示词（发给要接入的 AI / 工具）</p>
+    <button type="button" class="btn copybtn" data-copy="mcp-prompt">复制提示词</button>
+  </div>
+  <details class="fold">
+    <summary>提示词全文<span class="fold-act"></span></summary>
+    <textarea class="copybox" id="mcp-prompt" readonly spellcheck="false">{{.Data.MCPPrompt}}</textarea>
+  </details>
+
+  <div class="copyhead">
+    <p class="lbl">② MCP 令牌（与桥令牌同一枚）
+      {{if .Data.TokenLegacy}}<span class="pill mute">旧令牌无法显示</span>{{end}}
+    </p>
+    {{if .Data.Token}}<button type="button" class="btn copybtn" data-copy="mcp-token">复制令牌</button>{{end}}
+  </div>
+
+  {{if .Data.Token}}
+  <div class="token" id="mcp-token">{{.Data.Token}}</div>
+  <p class="sub" style="margin:8px 0 0">
+    鉴权方式：<code>Authorization: Bearer &lt;令牌&gt;</code>。持有令牌就能给 Muse 发消息，
+    不要发给不信任的工具；怀疑泄露就在上面「接入 Muse」里轮转，MCP 和 Muse 一起换新。
+  </p>
+  {{else if .Data.TokenLegacy}}
+  <div class="token" style="color:var(--muted)">这枚令牌签发得比「随时可复制」早，明文已经找不回来。在上面点「轮转令牌」换一枚新的。</div>
+  {{else}}
+  <div class="empty" style="padding:8px 0">还没有令牌，MCP 现在无法接入。在上面点「轮转令牌」生成一枚。</div>
+  {{end}}
 </div>
 
 <div class="card">

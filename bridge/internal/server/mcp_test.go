@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -277,5 +278,39 @@ func TestGroupChatterStorageRules(t *testing.T) {
 	convs, _ := f.st.ListConversations(t.Context(), f.bridge.ID, 10)
 	if len(convs) != 1 || convs[0].MessageCount != 1 {
 		t.Fatalf("名单内闲聊应留记录，实际 %+v", convs)
+	}
+}
+
+// 桥详情页有独立的「接入 MCP」卡：提示词可复制且不含令牌，令牌单独一段。
+func TestBridgeDetailMCPSection(t *testing.T) {
+	f := newFixture(t)
+	req := httptest.NewRequest("GET", "/bridges/1", nil)
+	f.addAdminCookies(t, req)
+	w := httptest.NewRecorder()
+	f.admin.ServeHTTP(w, req)
+	if w.Code != 200 {
+		t.Fatalf("详情页应 200: %d %s", w.Code, w.Body)
+	}
+	body := w.Body.String()
+	for _, want := range []string{
+		"接入 MCP", "MCP 接入提示词", "MCP 令牌",
+		`id="mcp-prompt"`, `data-copy="mcp-prompt"`, `data-copy="mcp-token"`,
+		"https://bridge.test/mcp", "send_message", "get_reply", "upload_id",
+	} {
+		if !strings.Contains(body, want) {
+			t.Fatalf("详情页缺少 %q", want)
+		}
+	}
+	// MCP 提示词里不能有令牌明文（令牌在单独一段）。
+	m := regexp.MustCompile(`(?s)<textarea[^>]*id="mcp-prompt"[^>]*>(.*?)</textarea>`).FindStringSubmatch(body)
+	if m == nil {
+		t.Fatal("详情页应有 MCP 提示词 textarea")
+	}
+	if strings.Contains(m[1], f.token) {
+		t.Fatal("MCP 提示词里不能出现令牌")
+	}
+	// 令牌在 MCP 令牌段能复制到。
+	if !strings.Contains(body, `id="mcp-token">`+f.token) {
+		t.Fatal("MCP 令牌段应显示桥令牌")
 	}
 }

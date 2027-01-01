@@ -647,6 +647,7 @@ type bridgeDetailData struct {
 	// 一旦混进令牌，它就会跟着聊天记录、剪贴板历史一起扩散。
 	// 分成两个按钮，用户想什么时候发、发给谁都能自己控制。
 	Prompt      string
+	MCPPrompt   string // 接入 MCP 的提示词，同样不含令牌
 	MCPURL      string // MCP 入口地址，鉴权用桥令牌
 	Token       string // 当前有效令牌的明文；没有可用令牌时为空
 	TokenLegacy bool   // 有有效令牌，但签发于"存密文"之前，复制不出来
@@ -705,7 +706,8 @@ func (s *Server) renderBridge(w http.ResponseWriter, r *http.Request, b *store.B
 		Data: bridgeDetailData{
 			Bridge: b, Tokens: tokens, Conversations: convs, DeadJobs: dead,
 			Blocked: blocked,
-			Prompt:  onboardPrompt(base, b.Slug), MCPURL: base + "/mcp", Token: tokPlain,
+			Prompt:  onboardPrompt(base, b.Slug), MCPPrompt: mcpPrompt(base, b.Slug),
+			MCPURL: base + "/mcp", Token: tokPlain,
 			TokenLegacy: legacy, JustCreated: justCreated,
 		},
 	})
@@ -751,6 +753,44 @@ Hook 与定时任务：
 - 同一批待处理不要反复唤醒自己：上一次唤醒后 90 秒内、且数量没有增加，继续等下一轮；
 - 唤醒只是提示「有活」，具体有哪些消息仍然要靠 poll 认领，不要拿 pending 的数字当消息内容。
 - 再建一个每 5 分钟运行一次的定时任务，内容和上面的 hook 完全一样：请求 GET {hook}，pending 为 0 就安静退出、大于 0 就走一遍 poll → reply，同样遵守 90 秒内不重复唤醒。它是 hook 的兜底：hook 漏掉或你没被唤醒时，定时任务最多迟 5 分钟把消息捞回来。`)
+}
+
+// mcpPrompt 生成"接入 MCP"的说明，发给要连这座桥的外部 AI / 工具。
+//
+// 和接入 Muse 的提示词同一原则：只放地址和用法，不放令牌，
+// 令牌在详情页单独一段复制。配置示例里的 <桥令牌> 由对方填入。
+func mcpPrompt(base, slug string) string {
+	return strings.NewReplacer("{base}", base, "{slug}", slug).Replace(`接入 MCP：给 Muse 发消息
+
+这是一个 MCP 服务（Streamable HTTP），连上之后你可以用工具给 Muse 发消息并同步等回复。回复直接回给你，不经过其他渠道。
+
+连接信息：
+- 端点：{base}/mcp
+- 传输：Streamable HTTP（POST JSON-RPC，无状态，不需要 session）
+- 鉴权：Authorization: Bearer <桥令牌>。令牌我另外单独发给你，不要让我粘贴在聊天里，通过你的安全录入方式保存。
+
+客户端配置示例（把 <桥令牌> 换成我给你的令牌）：
+{
+  "mcpServers": {
+    "muse-bridge-{slug}": {
+      "type": "http",
+      "url": "{base}/mcp",
+      "headers": { "Authorization": "Bearer <桥令牌>" }
+    }
+  }
+}
+
+工具：
+- send_message {text, wait_seconds, media} → 给 Muse 发消息并阻塞等回复，回复就是工具返回值。wait_seconds 默认 120、最大 600，0 表示只入队不等；超时没等到会返回 job_id；
+- get_reply {job_id, wait_seconds} → 按 job_id 继续等或查询回复，wait_seconds 默认 0（立即返回）。
+
+带图片/视频/文件时，send_message 的 media 三选一（最大 50MB）：
+- {"url": "https://..."}：文件在网上时用这个，服务端代为下载（仅公网地址）；
+- {"upload_id": "up_..."}：本地文件先上传再引用：POST {base}/upload（multipart，带同样的 Bearer 令牌，字段 file）拿到 upload_id，一次性、24 小时内有效；
+- {"data": "<base64>", "mime_type": "image/png", "filename": "x.png"}：小文件内联。
+Muse 回复带图片/音频时会内联返回，视频/文件给 download_path，带令牌 GET {base} + download_path 下载。
+
+连上后先发一条测试消息确认能收到回复，再开始正式使用。`)
 }
 
 func (s *Server) handleBridgeSettings(w http.ResponseWriter, r *http.Request) {
